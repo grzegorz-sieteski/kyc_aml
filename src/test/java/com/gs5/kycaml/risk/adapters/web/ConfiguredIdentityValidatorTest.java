@@ -13,8 +13,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * CR-07 (design addendum 2026-11-28 (2), item 6): the second guard of the decoder, tested on its own. Each
  * refusal below breaks exactly one check, so removing that check, and no other, turns its test red: the
- * issuer comparison, the "issuer configured" test, the audience intersection, the "audiences configured"
- * test, and the requirement of {@code exp}. The accepted token is the control that proves the validator is
+ * issuer comparison, the "issuer configured" test, the audience intersection, and the requirement of
+ * {@code exp}. (A check that audiences are configured is implied by the intersection: an empty set shares
+ * nothing with any token, so no separate test can tell it apart; it is a redundant guard, not a tested one.) The accepted token is the control that proves the validator is
  * not simply refusing everything.
  */
 class ConfiguredIdentityValidatorTest {

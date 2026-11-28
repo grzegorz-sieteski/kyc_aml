@@ -426,6 +426,32 @@ class IdentityIT {
                 .doesNotContain("C-ID-FRAME").doesNotContain("\"path\"").doesNotContain("timestamp");
     }
 
+    @Test
+    @DisplayName("SR-11 (D-36): a validly signed token whose caller is not identified gets the constant 401 for OPTIONS and a method the route does not take, like no token")
+    void shouldAnswerTheConstantNotIdentifiedToASignedTokenWhoseCallerIsNotIdentified() throws Exception {
+        var constant = raw(VIEW, null, null);
+        var withoutCentre = new java.util.LinkedHashMap<>(TestTokens.claims("MLRO"));
+        withoutCentre.remove("booking_centre");
+        var variants = new java.util.LinkedHashMap<String, Map<String, Object>>();
+        variants.put("a role of another application", with(TestTokens.claims("MLRO"), "roles", List.of("Directory.Read")));
+        variants.put("our role beside another application's", with(TestTokens.claims("MLRO"), "roles",
+                List.of("MLRO", "Directory.Read")));
+        variants.put("the same role twice", with(TestTokens.claims("MLRO"), "roles", List.of("MLRO", "MLRO")));
+        variants.put("no booking centre", withoutCentre);
+        variants.put("a booking centre that is not in scope", with(TestTokens.claims("MLRO"), "booking_centre",
+                "05000000-0000-0000-0000-000000000005"));
+
+        variants.forEach((name, claims) -> requestsToARouteThatTheRouteDoesNotTake().forEach(request -> {
+            try {
+                var answer = raw(request, KEYS.sign(claims), request.startsWith("POST") || request.startsWith("PUT")
+                        || request.startsWith("PATCH") ? "{}" : null);
+                assertThat(answer).as(name + ": " + request).isEqualTo(constant);
+            } catch (IOException unreachable) {
+                throw new java.io.UncheckedIOException(unreachable);
+            }
+        }));
+    }
+
     @ParameterizedTest(name = "no token: {0}")
     @org.junit.jupiter.params.provider.ValueSource(strings = {"GET /nothing-here", "GET /api/risk-profiles",
             "GET /api/risk-profiles/C-ID-FRAME/unknown", "POST /api/risk-profiles/C-ID-FRAME/evaluations/extra"})

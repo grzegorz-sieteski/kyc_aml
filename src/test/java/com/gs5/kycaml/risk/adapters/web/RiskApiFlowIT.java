@@ -32,8 +32,9 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 /**
  * The whole service over HTTP on a real PostgreSQL: the application context as it runs, the real
- * use cases, the real outbox and projector. Only the identity is injected, because the service has
- * no identity source yet and a resolver that invented callers would not be authentication.
+ * use cases, the real outbox and projector. Only the identity is injected: this class wants every role
+ * and booking centre without signing tokens (IdentityIT covers the real token path), and a resolver that
+ * invented callers in production would not be authentication.
  */
 @SpringBootTest(properties = {
         "app.booking-centres.0de00000-0000-0000-0000-00000000000d=DE",

@@ -108,8 +108,8 @@ class IdentitySettingsStartupIT {
     }
 
     @ParameterizedTest(name = "{0}")
-    @ValueSource(strings = {"", "PT5M1S", "PT6M", "PT1H", "P1D"})
-    @DisplayName("CR-04, SR-09 (D-21): a key cache time-to-live that is missing or above PT5M stops startup, and the failure names app.identity.key-cache-ttl")
+    @ValueSource(strings = {"", "PT5M1S", "PT6M", "PT1H", "P1D", "PT0S", "-PT1S", "PT0.999S", "PT0.002S"})
+    @DisplayName("CR-04, SR-09, CR-11, SR-12 (D-21): a key cache time-to-live that is missing, below PT1S or above PT5M stops startup, and the failure names app.identity.key-cache-ttl")
     void shouldRefuseToStartWithoutAKeyCacheTimeToLiveOfFiveMinutesAtMost(String value) {
         var failure = catchThrowable(() ->
                 new SpringApplicationBuilder(KycAmlApplication.class).run(argumentsWith(TTL, value)).close());
