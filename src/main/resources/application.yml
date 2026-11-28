@@ -69,8 +69,10 @@ app:
     role-claim: roles
     booking-centre-claim: booking_centre
     # How long the identity provider's keys are cached before they are fetched again (D-21): a revoked key
-    # stops verifying tokens after at most this long. Required, above zero and at most PT5M; PT5M is the
+    # stops verifying tokens after at most this long. Required, at least PT1S and at most PT5M; PT5M is the
     # longest allowed and the library's own default, stated here so that it is a decision, not an accident.
+    # A deployment may set less, never more. Below about PT30S a slow identity provider can cause spurious
+    # 401s (keys refetched too often). A bare number binds as milliseconds: write the unit (PT300S), not 300.
     key-cache-ttl: PT5M
 
   outbox:

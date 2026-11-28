@@ -1,5 +1,6 @@
 package com.gs5.kycaml.risk.adapters.web;
 
+import com.gs5.kycaml.risk.domain.BookingCentres;
 import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.jwk.source.JWKSource;
 import com.nimbusds.jose.jwk.source.JWKSourceBuilder;
@@ -13,6 +14,8 @@ import org.springframework.boot.security.oauth2.server.resource.autoconfigure.OA
 import org.springframework.context.annotation.Bean;
 import org.springframework.http.HttpMethod;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.security.authorization.AuthorizationDecision;
+import org.springframework.security.authorization.AuthorizationManager;
 import org.springframework.security.config.Customizer;
 import org.springframework.security.config.ObjectPostProcessor;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
@@ -25,6 +28,7 @@ import org.springframework.security.oauth2.server.resource.web.DefaultBearerToke
 import org.springframework.security.oauth2.server.resource.web.authentication.BearerTokenAuthenticationFilter;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.firewall.StrictHttpFirewall;
+import org.springframework.security.web.access.intercept.RequestAuthorizationContext;
 import org.springframework.security.web.header.HeaderWriterFilter;
 import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
 
@@ -168,7 +172,11 @@ class BearerTokenSecurityConfiguration {
     }
 
     @Bean
-    SecurityFilterChain riskApiSecurityFilterChain(HttpSecurity http) throws Exception {
+    SecurityFilterChain riskApiSecurityFilterChain(HttpSecurity http, ActorContextResolver actors,
+                                                   BookingCentres bookingCentres) throws Exception {
+        // SR-11 (D-36, D-24): the same decision the resources take, not only "the JWT validated".
+        AuthorizationManager<RequestAuthorizationContext> callerIdentified = (authentication, context) ->
+                new AuthorizationDecision(actors.identify(bookingCentres).isPresent());
         var notIdentified = new CallerNotIdentifiedAnswer();
         var routes = PathPatternRequestMatcher.withDefaults();
         var headerOnly = new DefaultBearerTokenResolver();
@@ -190,8 +198,8 @@ class BearerTokenSecurityConfiguration {
                 .logout(AbstractHttpConfigurer::disable)
                 .requestCache(AbstractHttpConfigurer::disable)
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
-                // CR-03, SR-03 (D-36): OPTIONS, or a method a route does not take, needs an authenticated
-                // principal; without one the entry point gives the constant 401 before MVC would answer 405.
+                // CR-03, SR-03 (D-36): OPTIONS, or a method a route does not take, needs an identified caller
+                // (a validated token is not enough); otherwise the constant 401 comes before MVC would answer 405.
                 .authorizeHttpRequests(requests -> requests
                         .requestMatchers(routes.matcher(HttpMethod.GET, ANY_CUSTOMER),
                                 routes.matcher(HttpMethod.GET, ANY_CUSTOMER + "/front-office-status"),
@@ -200,7 +208,7 @@ class BearerTokenSecurityConfiguration {
                         .requestMatchers(routes.matcher(ANY_CUSTOMER),
                                 routes.matcher(ANY_CUSTOMER + "/front-office-status"),
                                 routes.matcher(ANY_CUSTOMER + "/evaluations"),
-                                routes.matcher(ANY_CUSTOMER + "/decisions")).authenticated()
+                                routes.matcher(ANY_CUSTOMER + "/decisions")).access(callerIdentified)
                         .anyRequest().permitAll())
                 .exceptionHandling(exceptions -> exceptions
                         .authenticationEntryPoint(notIdentified)

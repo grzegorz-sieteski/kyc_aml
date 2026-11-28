@@ -14,11 +14,14 @@ import java.time.Duration;
  * and the message names the property.
  *
  * <p>A missing property arrives as {@code null} and is kept as zero, which the constraint refuses just the
- * same.
+ * same. Below the minimum the cache would be refreshed on nearly every token (CR-11, SR-12).
  */
 @Validated
 @ConfigurationProperties(prefix = "app.identity")
 record IdentityKeyCacheSettings(Duration keyCacheTtl) {
+
+    /** The shortest time a key set is cached. */
+    static final Duration MINIMUM = Duration.ofSeconds(1);
 
     /** The longest time a key set may be served from the cache. */
     static final Duration MAXIMUM = Duration.ofMinutes(5);
@@ -27,8 +30,8 @@ record IdentityKeyCacheSettings(Duration keyCacheTtl) {
         keyCacheTtl = keyCacheTtl == null ? Duration.ZERO : keyCacheTtl;
     }
 
-    @AssertTrue(message = "app.identity.key-cache-ttl must be set, above zero and at most PT5M")
+    @AssertTrue(message = "app.identity.key-cache-ttl must be set, at least {@link #MINIMUM} and at most PT5M")
     boolean isKeyCacheTtlWithinBounds() {
-        return keyCacheTtl.isPositive() && keyCacheTtl.compareTo(MAXIMUM) <= 0;
+        return keyCacheTtl.compareTo(MINIMUM) >= 0 && keyCacheTtl.compareTo(MAXIMUM) <= 0;
     }
 }
