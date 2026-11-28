@@ -136,8 +136,9 @@ Be honest about this, because the distinction matters:
   per-rule escape hatch left anywhere. Keep it that way: with it false, a typo in a package name
   turns a rule into a green test that checks nothing, and you will trust it.
 - `openapi/customer-risk-scoring.yaml` is the API contract of the four `risk` endpoints, a **draft for
-  the product owner's approval** (2026-11-27). No test checks it against the code yet: a change to a
-  route, a field, a status or a problem `type` changes the contract in the same commit.
+  the product owner's approval** (2026-11-27). `RiskApiContractIT` checks real responses against it
+  (every operation and status, closed response schemas): a change to a route, a field, a status or a problem
+  `type` changes the contract in the same commit, and that test stays green.
 - **`mvnw` and `scripts/check-write-lock.sh` must stay executable** (git mode `100755`). Until
   2026-11-27 both were `100644`, so every CI run failed at `./mvnw: Permission denied` before Maven
   started: no build had ever passed in CI, only locally. Maven compiles with whatever JDK `JAVA_HOME`

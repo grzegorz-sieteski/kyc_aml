@@ -1,6 +1,6 @@
 # customer-risk-scoring
 
-Stage: 6 · Status: MERGED 2026-11-28 (main + branch funny-wozniak); full gate and a fresh review of the merge pending
+Stage: 6 · Status: MERGED 2026-11-28 (main + branch funny-wozniak) and reviewed; OAS-01, OAS-02 and the review findings fixed; D-19, D-20/D-28, D-25 and D-30 are open work
 Updated: 2026-11-28
 
 ## Source
@@ -54,20 +54,22 @@ Two inconsistencies inside the harness itself, found while preparing this stage:
 
 ## Open defects
 
-OAS-01 and OAS-02, both Low, found while writing the API contract (section of 2026-11-27 below). Known gaps: no identity source (every call is 401 until one is chosen), no dead-letter handling for an outbox row that keeps failing (attempts make it visible), no real booking-centre configuration, no React yet.
+OAS-01 and OAS-02 (fixed 2026-11-28, section at the end). Known gaps: the identity source exists (JWT from Entra ID, D-13 to D-16) but not the application check of D-19, mutual TLS (D-20, D-28), the identification step for the BFF (D-25) or the role Operations (D-30); no dead-letter handling for an outbox row that keeps failing (attempts make it visible), no real booking-centre configuration, no React yet.
 
 ## Next
 
-As of 2026-11-27:
+As of 2026-11-28 (end of the merge and review round):
 
-1. **Product owner:** approve or correct the contract draft `openapi/customer-risk-scoring.yaml`, and
-   decide how a refusal names its field (OAS-01).
-2. **`@test-designer`**, in a fresh chat: a failing test for OAS-02, one for OAS-01 once it is decided,
-   and a contract test that checks the responses of `RiskApiFlowIT` against `openapi/`.
-3. The phase write-lock job of CI has never run: it runs only on a pull request labelled with its
-   phase. The next stage's work should go through such a pull request, not straight to `main`.
-
-Still open for the product owner: the identity source and dead-letter handling of the outbox.
+1. **Product owner:** approve or correct the contract `openapi/customer-risk-scoring.yaml` (0.2.0), answer
+   Q-1 (does a citizenship refusal also name its position?) and Q-2 (BR-09 "naming the country" means which
+   rated country) in the ADR, and dead-letter handling of the outbox.
+2. **`@architect`**, in a fresh chat: the design of D-19 (application check; onboarding registration; where an
+   application-only token gets its booking centre, which the spec leaves open), D-20 and D-28 (mutual TLS),
+   D-25 (the identification step for the BFF) and D-30 (role Operations). `@test-designer` follows.
+3. **Deployment, not code:** SR-06 (who may write the booking-centre attribute in the Entra tenant) and SR-07
+   (ID token against access token while the BFF and the API share a registration); a maximum token
+   lifetime (SR-08, not in the spec); Spring Boot 4.1.3.
+4. The phase write-lock job of CI has never run: it runs only on a pull request labelled with its phase.
 
 ## Status (2026-11-07)
 
@@ -445,7 +447,7 @@ restarted by hand after a container restart left a stale containerd pid.
 | Item | State |
 |---|---|
 | RelayPressureSpike fails when run by hand | fixed (`ALTER` of V3's columns removed); passes with Docker up |
-| OpenAPI contract for the four endpoints | written (`openapi/risk-profiles.yaml`), YAML valid, references resolved; contract tests not yet written |
+| OpenAPI contract for the four endpoints | historical (branch funny-wozniak): written as `openapi/risk-profiles.yaml`; replaced on 2026-11-28 by `openapi/customer-risk-scoring.yaml`, checked by `RiskApiContractIT` |
 | BFF boundary | architect writes `docs/adr/bff-boundary.md` (in progress) |
 | Dead-letter | decided: spec D-18 and BR-44 to BR-46. Design and implementation not started; the releasing role is open for the product owner |
 | Identity: key-fetch trade-off (F1) | onboarding accepted internal-only (D-17); customer-facing via BFF; no code change |
@@ -506,3 +508,41 @@ BFF without judging it, and a two-step identify-then-send. Warnings in the banne
 Service side of D-25 verified. Blocker: OPTIONS and some Tomcat protocol refusals answer before identification
 and are outside D-26. Product-owner input needed on the Tomcat refusals and on how the Operations role (D-30)
 is identified. Next: spec consistency fix for D-30, then v9 for this increment only (D-34).
+
+## 2026-11-28: the two lines merged, reviewed and fixed
+
+**Merge.** `main` (mode fix, contract draft, ADR addendum) and branch `claude/nifty-goldberg-djukdu`'s sibling
+`funny-wozniak-nec2ik` (identity source, D-19 to D-39 in the spec, BFF design drafts) grew from `7bfb1cd`.
+Merged as `d2bd785`; conflicts were two documents, both sides kept. Full verify on the merge: 0 Checkstyle
+violations, Surefire 346, Failsafe 215.
+
+**Review of the merge** (fresh read-only `@code-reviewer` and `@sec-reviewer`): both `[CHANGES REQUIRED]`, no
+blocker, cryptographic core sound (signature, issuer, audience, algorithm, key source held under attack).
+Fixed through stages 2, 3, 4 (ADR addendum (2), commits `2119b20`, `d18642f`; each gate run by the
+orchestrator): D-23 foreign roles refused; identity URIs https-only; one HTTP framing for every not-identified
+answer; explicit key cache time-to-live (`app.identity.key-cache-ttl`, PT1S to PT5M, shipped PT5M);
+unauthenticated OPTIONS and wrong methods answer the constant 401 (D-36); OAS-01 (`field`); OAS-02 (moments
+to the microsecond); the contract test; one contract; stronger validator and settings tests.
+
+**Re-review** of `d2bd785..d18642f`: both `[CHANGES REQUIRED]`, no blocker. Fixed in round 8 (`1c30358`,
+`31e7498`; gate: 0 Checkstyle violations, Surefire 420, Failsafe 313): SR-11 (a signed token whose caller is
+not identified got MVC's 405 and OPTIONS answers; the rule now asks `identify`), CR-11 and SR-12 (no floor
+on the TTL: now at least PT1S), CR-12, CR-13, CR-14 (statements and comments that were false). The round 8 fixes
+were not reviewed again by a fresh reviewer; they are two small changes, each with a failing test first.
+
+**Not fixed, recorded.**
+
+| ID | Finding | Why not now |
+|---|---|---|
+| SR-01, CR-02 | D-19: the application of the token is never checked; a user token with the onboarding role passes | needs a design: the spec leaves open where an application-only token gets its booking centre |
+| D-20, D-28, D-25, D-30 | mutual TLS; the identification step for the BFF; the role Operations | spec decisions, each a feature; D-34 puts them in this increment, no stage has started them |
+| SR-06, SR-07 | booking centre attribute writable by a user? ID token accepted as access token? | tenant setup, not code |
+| SR-08 | no maximum token lifetime, no replay defence | not in the spec |
+| SR-13 | an unauthenticated `GET .../%2e%2e/%2e%2e/evaluations` makes Spring log one WARN per request with the decoded path | predates the round; log hygiene and a log flood lever |
+| CR-15 | `IdentityKeyCacheIT` shows a refetch within 15 s, not the bound itself; no revocation test | taste; time-based test kept short |
+| CR-16 | stage 3 wrote `openapi/` and `pom.xml`, which the write-lock script does not watch | deliberate, named in the ADR (section E); the script could watch both in stage 4 |
+| CR-09 | BR-03 says the role comes before any input; BR-37 and D-08 read the body first for decisions | spec tension, for the business analyst; the contract states the real order |
+| CR-17 | an import out of order | taste |
+
+`ActorContextResolver` still says "No identity source" in the Javadoc of its no-argument constructor: true of
+that constructor, left as it is.
