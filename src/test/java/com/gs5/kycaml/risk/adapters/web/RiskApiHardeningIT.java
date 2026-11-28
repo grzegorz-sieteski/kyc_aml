@@ -420,8 +420,12 @@ class RiskApiHardeningIT {
     class Answers {
 
         @ParameterizedTest(name = "{0}")
-        @ValueSource(strings = {"DELETE /api/risk-profiles/C-HD-SECRET", "GET /api/risk-profiles/C-HD-SECRET/unknown",
-                "GET /api/risk-profiles/C-HD-SECRET/evaluations", "GET /nothing-here"})
+        // A wrong method on a route (DELETE the view, GET the evaluations) is not here: this class sends no token
+        // (callAs only replaces the resolver, which the security filters do not see), and since D-36 a request
+        // with no token on a route and a method it does not take is the constant 401. With a token it is still
+        // the constant request-not-handled; that case is IdentityIT.shouldKeepAnsweringAWrongMethodWithAValidToken
+        // AsNotHandled (stage 3 correction, 2026-11-28).
+        @ValueSource(strings = {"GET /api/risk-profiles/C-HD-SECRET/unknown", "GET /nothing-here"})
         @DisplayName("an answer from outside the four resources is a constant problem, request-not-handled")
         void shouldAnswerContainerErrorsWithAConstantProblem(String request) throws Exception {
             callAs(ActorRole.AML_ANALYST_L2);

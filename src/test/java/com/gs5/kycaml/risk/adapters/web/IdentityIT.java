@@ -422,7 +422,8 @@ class IdentityIT {
         var answer = raw(request, KEYS.sign(TestTokens.claims("AML_ANALYST_L2")), null);
 
         assertThat(answer.statusLine()).isEqualTo("HTTP/1.1 405 ");
-        assertThat(answer.body()).contains("urn:problem-type:risk:request-not-handled");
+        assertThat(answer.body()).contains("urn:problem-type:risk:request-not-handled")
+                .doesNotContain("C-ID-FRAME").doesNotContain("\"path\"").doesNotContain("timestamp");
     }
 
     @ParameterizedTest(name = "no token: {0}")
