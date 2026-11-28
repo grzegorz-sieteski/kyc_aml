@@ -1,5 +1,20 @@
 # ADR: Backend-for-frontend boundary, ninth draft (v9): the service side of this increment
 
+> **Audit 2026-11-28 (ninth): `[CHANGES REQUIRED]`, one blocker, eight warnings. Do not implement.** The stage-2
+> gate passes (commands 1 to 3, queries 1 and 2, every refusal in order). Blocker B1: rows that V6 converts break
+> BR-40, BR-45 and BR-46. The hold rides the version gate, so an older released event never clears it
+> (`ViewProjector` upsert gate); converted rows get no log line or count; an old relay during a rolling deploy
+> leaves a PENDING row at ten attempts that blocks its profile and cannot be released; the conversion INSERT
+> needs DISTINCT. Warnings: W1 the claim takes one row per profile per round (five existing tests break, the
+> in-chunk rule never runs); W2 Tomcat refusals do reach the error page and a malformed header line is logged
+> at INFO (BR-43); W3 the default firewall already admits TAB, the real case is C1 characters; W4 the JDK trusts
+> a leaf by subject and key, and `reload-on-update` from the environment reopens CA-only trust; W5 a failed hold
+> still commits the quarantine (fails open, not asked); W6 V6 holds ACCESS EXCLUSIVE while it rebuilds a
+> partial index and validates a CHECK; W7 test plan (18.28 against BR-37, 18.26 waits on the size limit,
+> stage-3 compilability, guards unmarked, masking untested); W8 the starter adds an observation filter and
+> side meters, a counter resets on restart, and with no exporter the metric is not visible. F1 (a), F2, F3,
+> F4 (this increment) and F5 are closed. Next draft: v10.
+
 > **Status: Proposed, 2026-11-27. Not audited. Do not implement** until the tests of section 14 are red in stage 3.
 > v9 answers the eighth audit (blocker F1, warnings F2 to F5, notes) under D-26 to D-39. It is the design of
 > **this increment only (D-34)**: the service side. Everything the BFF itself does is listed in section 15 by the

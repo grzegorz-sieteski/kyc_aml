@@ -461,3 +461,17 @@ BFF without judging it, and a two-step identify-then-send. Warnings in the banne
 Service side of D-25 verified. Blocker: OPTIONS and some Tomcat protocol refusals answer before identification
 and are outside D-26. Product-owner input needed on the Tomcat refusals and on how the Operations role (D-30)
 is identified. Next: spec consistency fix for D-30, then v9 for this increment only (D-34).
+
+### 2026-11-28: BFF boundary ADR v9 audited
+
+- Independent architect audit (read-only, fresh context): `[CHANGES REQUIRED]`, one blocker, eight warnings.
+  Stage-2 gate passes for commands 1 to 3 and queries 1 and 2.
+- B1: the V6 transition. The quarantine hold uses the version-gated upsert, so it sticks after release when a
+  later version was already projected; converted rows are never signalled (BR-46); a relay of today's code
+  during a rolling deploy strands a row at ten attempts; the conversion insert needs DISTINCT.
+- W1 to W8: claim rule throughput and five existing tests; Tomcat refusals reach the error page and log the bad
+  header line; firewall premise (TAB is default, C1 is the case); mTLS subject-and-key trust and
+  `reload-on-update`; hold failure fails open; V6 locking; test plan; Micrometer side effects and visibility.
+- New owner decisions surfaced: hold failure trade-off, meaning of "the count" in BR-46, certificate renewal
+  rule, counter or gauge. Next: v10.
+
