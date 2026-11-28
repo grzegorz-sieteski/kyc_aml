@@ -5,6 +5,8 @@ import com.gs5.kycaml.risk.adapters.access.Admission;
 import com.gs5.kycaml.risk.adapters.access.OperationGate;
 import com.gs5.kycaml.risk.adapters.access.RiskPermissions;
 import com.gs5.kycaml.risk.domain.BookingCentres;
+import com.gs5.kycaml.risk.domain.CountryField;
+import com.gs5.kycaml.risk.domain.CriticalFactField;
 import com.gs5.kycaml.risk.domain.EvaluateCustomerRiskCommand;
 import com.gs5.kycaml.risk.domain.EvaluateCustomerRiskError;
 import com.gs5.kycaml.risk.domain.EvaluateCustomerRiskUseCase;
@@ -97,22 +99,22 @@ class EvaluateCustomerRiskResource {
                     "customer-number-control-character", "The customer number contains a control character.");
             case Refusal.Rejected(EvaluateCustomerRiskError.ProfileClassNotRecognised _) -> invalid(
                     "profile-class-not-recognised", "The customer profile class is not recognised.");
-            case Refusal.Rejected(EvaluateCustomerRiskError.CountryInvalid _) -> invalid(
-                    "country-invalid", "A country code is not a valid ISO 3166-1 code.");
+            case Refusal.Rejected(EvaluateCustomerRiskError.CountryInvalid(var field)) -> invalid(
+                    "country-invalid", "A country code is not a valid ISO 3166-1 code.", member(field));
             case Refusal.Rejected(EvaluateCustomerRiskError.NoCitizenship _) -> invalid(
                     "no-citizenship", "At least one citizenship is required.");
             case Refusal.Rejected(EvaluateCustomerRiskError.TooManyCitizenships _) -> invalid(
                     "too-many-citizenships", "Too many citizenships are given.");
-            case Refusal.Rejected(EvaluateCustomerRiskError.GeographicClassInvalid _) -> invalid(
-                    "geographic-class-invalid", "A geographic risk class is not recognised.");
+            case Refusal.Rejected(EvaluateCustomerRiskError.GeographicClassInvalid(var field)) -> invalid(
+                    "geographic-class-invalid", "A geographic risk class is not recognised.", member(field));
             case Refusal.Rejected(EvaluateCustomerRiskError.ChannelNotRecognised _) -> invalid(
                     "channel-not-recognised", "The onboarding channel is not recognised.");
             case Refusal.Rejected(EvaluateCustomerRiskError.ProductRequestMissing _) -> invalid(
                     "product-request-missing", "Whether a high-risk product was requested is missing.");
             case Refusal.Rejected(EvaluateCustomerRiskError.AdverseMediaClassNotRecognised _) -> invalid(
                     "adverse-media-class-not-recognised", "The adverse media class is not recognised.");
-            case Refusal.Rejected(EvaluateCustomerRiskError.CriticalFactMissing _) -> invalid(
-                    "critical-fact-missing", "A critical fact answer is missing.");
+            case Refusal.Rejected(EvaluateCustomerRiskError.CriticalFactMissing(var field)) -> invalid(
+                    "critical-fact-missing", "A critical fact answer is missing.", member(field));
             case Refusal.Rejected(EvaluateCustomerRiskError.RiskProfileChangedConcurrently _) -> problem(
                     HttpStatus.CONFLICT, "risk-profile-changed-concurrently",
                     "The risk profile was changed at the same time. Evaluate again.");
@@ -120,6 +122,29 @@ class EvaluateCustomerRiskResource {
             case Refusal.Rejected(EvaluateCustomerRiskError.BookingCentreUnknown _) ->
                     ProblemResponses.notIdentified();
         };
+    }
+
+    /** The request member a country refusal is about (OAS-01); one constant per member, never the request's text. */
+    private static String member(CountryField field) {
+        return switch (field) {
+            case RESIDENCE -> RequestBodies.RESIDENCE;
+            case CITIZENSHIP -> RequestBodies.CITIZENSHIPS;
+            case BIRTH -> RequestBodies.BIRTH;
+            case LOGIN -> RequestBodies.LOGIN_COUNTRY;
+        };
+    }
+
+    /** The request member a critical fact refusal is about (OAS-01). */
+    private static String member(CriticalFactField field) {
+        return switch (field) {
+            case SANCTIONS_MATCH -> RequestBodies.SANCTIONS_MATCH;
+            case TERRORIST_LINK -> RequestBodies.TERRORIST_LINK;
+            case FORGED_IDENTITY -> RequestBodies.FORGED_IDENTITY;
+        };
+    }
+
+    private static ResponseEntity<Object> invalid(String code, String detail, String field) {
+        return ProblemResponses.of(HttpStatus.BAD_REQUEST, code, detail, INSTANCE, field);
     }
 
     private static ResponseEntity<Object> invalid(String code, String detail) {

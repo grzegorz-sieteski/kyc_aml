@@ -15,24 +15,33 @@ import java.util.Optional;
  */
 final class RequestBodies {
 
+    /** The request members, spelled as the request schema spells them: read here, named in a refusal. */
+    static final String RESIDENCE = "residence";
+    static final String CITIZENSHIPS = "citizenships";
+    static final String BIRTH = "birth";
+    static final String LOGIN_COUNTRY = "loginCountry";
+    static final String SANCTIONS_MATCH = "sanctionsMatch";
+    static final String TERRORIST_LINK = "terroristLink";
+    static final String FORGED_IDENTITY = "forgedIdentity";
+
     private RequestBodies() {
     }
 
     static RawEvaluateCustomerRisk evaluation(String customerNumber, JsonFields body) {
         return new RawEvaluateCustomerRisk(customerNumber,
                 body.text("profileClass").orElse(null),
-                ratedCountry(body.object("residence")),
-                body.objects("citizenships")
+                ratedCountry(body.object(RESIDENCE)),
+                body.objects(CITIZENSHIPS)
                         .map(countries -> countries.stream().map(RequestBodies::ratedCountryOrBlank).toList())
                         .orElse(null),
-                ratedCountry(body.object("birth")),
-                body.text("loginCountry").orElse(null),
+                ratedCountry(body.object(BIRTH)),
+                body.text(LOGIN_COUNTRY).orElse(null),
                 body.text("channel").orElse(null),
                 body.yesOrNo("highRiskProductRequest").orElse(null),
                 body.text("adverseMediaClass").orElse(null),
-                body.yesOrNo("sanctionsMatch").orElse(null),
-                body.yesOrNo("terroristLink").orElse(null),
-                body.yesOrNo("forgedIdentity").orElse(null));
+                body.yesOrNo(SANCTIONS_MATCH).orElse(null),
+                body.yesOrNo(TERRORIST_LINK).orElse(null),
+                body.yesOrNo(FORGED_IDENTITY).orElse(null));
     }
 
     static RawRecordComplianceDecision decision(String customerNumber, JsonFields body) {

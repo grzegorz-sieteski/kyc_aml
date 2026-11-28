@@ -4,6 +4,7 @@ import com.gs5.kycaml.shared.kernel.Result;
 import org.jspecify.annotations.Nullable;
 
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.UUID;
 
@@ -23,6 +24,13 @@ final class CustomerRiskProfile {
     record Outcome(CustomerRiskProfile profile, RecordedFact fact, List<RiskDomainEvent> events) { }
 
     private static final long FIRST_VERSION = 1L;
+
+    /**
+     * Every moment is recorded to the microsecond (OAS-02): PostgreSQL's {@code TIMESTAMPTZ} keeps no
+     * more, and its driver rounds instead of truncating, so a finer moment would differ between the JSON
+     * copies and the columns, and could be rounded to later than the clock reading.
+     */
+    static final ChronoUnit RECORDED_PRECISION = ChronoUnit.MICROS;
 
     private final RiskProfileId id;
     private final UUID tenantId;
@@ -51,7 +59,8 @@ final class CustomerRiskProfile {
 
     /** The first evaluation of a customer in a booking centre (BR-29). */
     static Outcome create(RiskProfileId id, UUID tenantId, EvaluateCustomerRiskCommand inputs,
-                          Evaluation evaluation, String actorId, Instant now, UUID eventId) {
+                          Evaluation evaluation, String actorId, Instant reading, UUID eventId) {
+        var now = reading.truncatedTo(RECORDED_PRECISION);
         var created = new CustomerRiskProfile(id, tenantId, inputs.customerNumber(), null, evaluation, now,
                 null, null, now);
         return created.evaluated(inputs, evaluation, actorId, now, eventId);
@@ -68,8 +77,9 @@ final class CustomerRiskProfile {
      * A later evaluation replaces the evaluation and keeps a decided track (BR-13, BR-31): an
      * evaluation never lowers a track compliance staff set.
      */
-    Outcome reevaluate(EvaluateCustomerRiskCommand inputs, Evaluation evaluation, String actorId, Instant now,
+    Outcome reevaluate(EvaluateCustomerRiskCommand inputs, Evaluation evaluation, String actorId, Instant reading,
                        UUID eventId) {
+        var now = reading.truncatedTo(RECORDED_PRECISION);
         return new CustomerRiskProfile(id, tenantId, customerNumber, version, evaluation, now, decidedTrack,
                 latestDecision, now).evaluated(inputs, evaluation, actorId, now, eventId);
     }
@@ -81,7 +91,8 @@ final class CustomerRiskProfile {
      */
     Result<Outcome, RecordComplianceDecisionError> decide(DecisionKind kind, Justification justification,
                                                           RiskProfileVersion versionViewed, String actorId,
-                                                          Instant now, UUID eventId) {
+                                                          Instant reading, UUID eventId) {
+        var now = reading.truncatedTo(RECORDED_PRECISION);
         if (version == null || version != versionViewed.value()) {
             return Result.failure(new RecordComplianceDecisionError.RiskProfileChangedSinceViewed());
         }

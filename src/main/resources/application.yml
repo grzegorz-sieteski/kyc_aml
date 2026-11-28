@@ -68,6 +68,10 @@ app:
     actor-claim: oid
     role-claim: roles
     booking-centre-claim: booking_centre
+    # How long the identity provider's keys are cached before they are fetched again (D-21): a revoked key
+    # stops verifying tokens after at most this long. Required, above zero and at most PT5M; PT5M is the
+    # longest allowed and the library's own default, stated here so that it is a decision, not an accident.
+    key-cache-ttl: PT5M
 
   outbox:
     relay:

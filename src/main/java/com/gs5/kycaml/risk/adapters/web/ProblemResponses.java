@@ -20,6 +20,7 @@ import java.net.URI;
 final class ProblemResponses {
 
     private static final String TYPE_PREFIX = "urn:problem-type:risk:";
+    private static final String FIELD = "field";
     private static final String NOT_IDENTIFIED = "caller-not-identified";
     private static final String NOT_IDENTIFIED_DETAIL = "The caller could not be identified.";
     private static final String NOT_IDENTIFIED_INSTANCE = "/api/risk-profiles";
@@ -78,6 +79,21 @@ final class ProblemResponses {
                 .cacheControl(CacheControl.noStore())
                 .contentType(MediaType.APPLICATION_PROBLEM_JSON)
                 .body(problem(status, code, detail, instance));
+    }
+
+    /**
+     * A problem that also names the request member it is about (OAS-01): the {@code field} extension
+     * member, written at the top level. The caller passes one of the server's own constants, never text
+     * taken from the request.
+     */
+    static ResponseEntity<Object> of(HttpStatus status, String code, String detail, String instance,
+                                     String field) {
+        var problem = problem(status, code, detail, instance);
+        problem.setProperty(FIELD, field);
+        return ResponseEntity.status(status)
+                .cacheControl(CacheControl.noStore())
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem);
     }
 
     /**

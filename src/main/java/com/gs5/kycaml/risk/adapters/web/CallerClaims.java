@@ -18,9 +18,9 @@ import java.util.Optional;
  *
  * <p>The claim names are configuration ({@code app.identity.*}), so the identity provider's setup can
  * change without a release. Each claim must have the expected JSON type: the actor and the booking centre
- * a string, the roles a string or an array of strings. Values that are not {@link ActorRole} names are
- * roles of other applications and are ignored; exactly one {@link ActorRole} must remain (D-15). The
- * booking centre and the actor are checked by {@link AuthenticatedCaller#parse}. Any other outcome is
+ * a string, the roles a string or an array of strings. The roles must be exactly one value, and it must
+ * be an {@link ActorRole} name (D-15, D-23): a role of another application is not ignored, it refuses the
+ * token. The booking centre and the actor are checked by {@link AuthenticatedCaller#parse}. Any other outcome is
  * empty, never a partial or guessed caller, and never a reason.
  */
 @Component
@@ -51,14 +51,16 @@ final class CallerClaims {
         return value instanceof String text ? Optional.of(text) : Optional.empty();
     }
 
-    /** Exactly one role of this service among the values, matched by exact name; otherwise empty. */
+    /**
+     * The role claim holds exactly one value, and that value is the exact name of an {@link ActorRole}
+     * (D-15, D-23). A role of another application, beside it or instead of it, identifies nobody.
+     */
     private static Optional<ActorRole> onlyRole(@Nullable Object value) {
-        return roleValues(value).flatMap(values -> {
-            var ours = Arrays.stream(ActorRole.values())
-                    .filter(role -> values.contains(role.name()))
-                    .toList();
-            return ours.size() == 1 ? Optional.of(ours.getFirst()) : Optional.empty();
-        });
+        return roleValues(value)
+                .filter(values -> values.size() == 1)
+                .flatMap(values -> Arrays.stream(ActorRole.values())
+                        .filter(role -> role.name().equals(values.getFirst()))
+                        .findFirst());
     }
 
     /** A single string, or an array whose every element is a string; any other shape is empty. */

@@ -74,5 +74,8 @@ final class CallerNotIdentifiedAnswer
         out.getHeaders().setCacheControl(CacheControl.noStore());
         out.getHeaders().set(HttpHeaders.WWW_AUTHENTICATE, ProblemResponses.BEARER_CHALLENGE);
         json.write(ProblemResponses.notIdentifiedProblem(), MediaType.APPLICATION_PROBLEM_JSON, out);
+        // As Spring MVC does after a resource's answer (SR-04): flushed, so the response is committed with
+        // chunked framing. Left unflushed, the container would add a Content-Length instead.
+        out.flush();
     }
 }

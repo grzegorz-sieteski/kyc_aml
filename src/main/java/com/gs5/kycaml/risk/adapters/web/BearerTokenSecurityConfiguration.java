@@ -11,6 +11,7 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.boot.security.oauth2.server.resource.autoconfigure.JwkSetUriJwtDecoderBuilderCustomizer;
 import org.springframework.boot.security.oauth2.server.resource.autoconfigure.OAuth2ResourceServerProperties;
 import org.springframework.context.annotation.Bean;
+import org.springframework.http.HttpMethod;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.security.config.Customizer;
 import org.springframework.security.config.ObjectPostProcessor;
@@ -25,9 +26,11 @@ import org.springframework.security.oauth2.server.resource.web.authentication.Be
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.firewall.StrictHttpFirewall;
 import org.springframework.security.web.header.HeaderWriterFilter;
+import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
 
 import java.net.MalformedURLException;
 import java.net.URI;
+import java.time.Duration;
 import java.util.List;
 import java.util.stream.Collectors;
 
@@ -56,7 +59,7 @@ import java.util.stream.Collectors;
  * and requires {@code exp} (I-01, I-02), and the keys come from a rate-limited source (I-06).
  */
 @Configuration
-@EnableConfigurationProperties(IdentitySettings.class)
+@EnableConfigurationProperties({IdentitySettings.class, IdentityKeyCacheSettings.class})
 class BearerTokenSecurityConfiguration {
 
     /** How long the service waits to connect to the identity provider's key set, in milliseconds. */
@@ -64,6 +67,19 @@ class BearerTokenSecurityConfiguration {
 
     /** How long the service waits for the key set once connected, in milliseconds. */
     private static final int KEY_SET_READ_TIMEOUT_MILLIS = 2_000;
+
+    /** Nimbus's default wait for one key set fetch to finish when another is under way. */
+    private static final Duration DEFAULT_REFRESH_TIMEOUT = Duration.ofSeconds(15);
+
+    /** The key set is not fetched more than twice in this time at most; shortened with the cache lifetime. */
+    private static final Duration LONGEST_RATE_LIMIT = Duration.ofMillis(JWKSourceBuilder.DEFAULT_RATE_LIMIT_MIN_INTERVAL);
+
+    /** Nimbus needs the rate limit well under the cache lifetime, and the refresh timeout under a quarter of it. */
+    private static final long RATE_LIMIT_DIVISOR = 2;
+    private static final long REFRESH_TIMEOUT_DIVISOR = 4;
+
+    private static final String API_ROOT = "/api/risk-profiles";
+    private static final String ANY_CUSTOMER = API_ROOT + "/*";
 
     /**
      * Spring Security's strict firewall, with the exceptions the API's own rules need, and no others. The
@@ -101,6 +117,12 @@ class BearerTokenSecurityConfiguration {
      * {@link JWKSourceBuilder#DEFAULT_RATE_LIMIT_MIN_INTERVAL} (Nimbus's limiter lets a second one through),
      * whatever the callers send; the connect and read timeouts bound how long one fetch can hold a request.
      *
+     * <p>The cache lives {@code app.identity.key-cache-ttl} (D-21), so a key the provider revoked stops
+     * verifying tokens after that long. Nimbus rejects a short time-to-live unless the other times are
+     * smaller than it, so they scale with it and never exceed their own defaults: the rate limit is half of
+     * it (at most 30 seconds), the wait for a fetch under way a quarter of it (at most 15 seconds), and no
+     * refresh ahead of the expiry, which would need a third time inside the first.
+     *
      * <p>Only the key selector of Spring Boot's decoder is replaced: the algorithms are still those of
      * {@code jws-algorithms}, the validators are still Spring Boot's, and the issuer is still never used for
      * discovery. A refresh refused by the limiter means "no such key", so the token is an invalid one like
@@ -108,6 +130,7 @@ class BearerTokenSecurityConfiguration {
      */
     @Bean
     JwkSetUriJwtDecoderBuilderCustomizer rateLimitedKeySet(IdentitySettings settings,
+                                                           IdentityKeyCacheSettings cache,
                                                            OAuth2ResourceServerProperties properties)
             throws MalformedURLException {
         var algorithms = properties.getJwt().getJwsAlgorithms().stream()
@@ -117,8 +140,9 @@ class BearerTokenSecurityConfiguration {
                 .create(URI.create(settings.jwkSetUri()).toURL(), new DefaultResourceRetriever(
                         KEY_SET_CONNECT_TIMEOUT_MILLIS, KEY_SET_READ_TIMEOUT_MILLIS,
                         JWKSourceBuilder.DEFAULT_HTTP_SIZE_LIMIT))
-                .cache(true)
-                .rateLimited(JWKSourceBuilder.DEFAULT_RATE_LIMIT_MIN_INTERVAL)
+                .cache(cache.keyCacheTtl().toMillis(), refreshTimeout(cache.keyCacheTtl()).toMillis())
+                .refreshAheadCache(false)
+                .rateLimited(rateLimit(cache.keyCacheTtl()).toMillis())
                 .build();
         JWKSource<SecurityContext> noKeyWhenLimited = (selector, context) -> {
             try {
@@ -131,9 +155,22 @@ class BearerTokenSecurityConfiguration {
                 processor.setJWSKeySelector(new JWSVerificationKeySelector<>(algorithms, noKeyWhenLimited)));
     }
 
+    private static Duration rateLimit(Duration timeToLive) {
+        return min(LONGEST_RATE_LIMIT, timeToLive.dividedBy(RATE_LIMIT_DIVISOR));
+    }
+
+    private static Duration refreshTimeout(Duration timeToLive) {
+        return min(DEFAULT_REFRESH_TIMEOUT, timeToLive.dividedBy(REFRESH_TIMEOUT_DIVISOR));
+    }
+
+    private static Duration min(Duration first, Duration second) {
+        return first.compareTo(second) <= 0 ? first : second;
+    }
+
     @Bean
     SecurityFilterChain riskApiSecurityFilterChain(HttpSecurity http) throws Exception {
         var notIdentified = new CallerNotIdentifiedAnswer();
+        var routes = PathPatternRequestMatcher.withDefaults();
         var headerOnly = new DefaultBearerTokenResolver();
         headerOnly.setAllowFormEncodedBodyParameter(false);
         headerOnly.setAllowUriQueryParameter(false);
@@ -153,7 +190,18 @@ class BearerTokenSecurityConfiguration {
                 .logout(AbstractHttpConfigurer::disable)
                 .requestCache(AbstractHttpConfigurer::disable)
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
-                .authorizeHttpRequests(requests -> requests.anyRequest().permitAll())
+                // CR-03, SR-03 (D-36): OPTIONS, or a method a route does not take, needs an authenticated
+                // principal; without one the entry point gives the constant 401 before MVC would answer 405.
+                .authorizeHttpRequests(requests -> requests
+                        .requestMatchers(routes.matcher(HttpMethod.GET, ANY_CUSTOMER),
+                                routes.matcher(HttpMethod.GET, ANY_CUSTOMER + "/front-office-status"),
+                                routes.matcher(HttpMethod.POST, ANY_CUSTOMER + "/evaluations"),
+                                routes.matcher(HttpMethod.POST, ANY_CUSTOMER + "/decisions")).permitAll()
+                        .requestMatchers(routes.matcher(ANY_CUSTOMER),
+                                routes.matcher(ANY_CUSTOMER + "/front-office-status"),
+                                routes.matcher(ANY_CUSTOMER + "/evaluations"),
+                                routes.matcher(ANY_CUSTOMER + "/decisions")).authenticated()
+                        .anyRequest().permitAll())
                 .exceptionHandling(exceptions -> exceptions
                         .authenticationEntryPoint(notIdentified)
                         .accessDeniedHandler(notIdentified))
