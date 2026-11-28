@@ -8,6 +8,8 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -30,7 +32,12 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
+
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -545,6 +552,157 @@ class RiskApiHardeningIT {
 
             assertThat(answer.status()).as(answer.body()).isEqualTo(200);
             assertThat(versionOf(expectedNumber)).isEqualTo(1L);
+        }
+    }
+
+    // ============================================================================ OAS-01
+
+    @Nested
+    @DisplayName("OAS-01 (BR-08, BR-09, BR-12): three refusals name the request member they are about, and no other problem has a field")
+    class Fields {
+
+        private static final JsonMapper JSON = JsonMapper.builder().build();
+        private static final String INSTANCE = "/api/risk-profiles/evaluations";
+
+        private static final String RESIDENCE = "\"residence\":" + DE_LOW;
+        private static final String CITIZENSHIPS = "\"citizenships\":[" + DE_LOW + "]";
+        private static final String BIRTH = "\"birth\":" + DE_LOW;
+
+        private static String badCountry(String member) {
+            return "\"" + member + "\":{\"country\":\"QQ\",\"riskClass\":\"LOW\"}";
+        }
+
+        private static String badClass(String member) {
+            return "\"" + member + "\":{\"country\":\"DE\",\"riskClass\":\"NO_SUCH_CLASS\"}";
+        }
+
+        /** A valid E3 body, one member replaced. Fails the test if the member is not there: no silent 200. */
+        private static String withReplaced(String valid, String member, String replacement) {
+            var body = valid.replace(member, replacement);
+            assertThat(body).as("the body changed where %s was", member).isNotEqualTo(valid);
+            return body;
+        }
+
+        private static Arguments refusal(String type, String field, String member, String replacement) {
+            return Arguments.of(type, field, member, replacement);
+        }
+
+        static Stream<Arguments> tenRefusalsThatNameAField() {
+            return Stream.of(
+                    refusal("country-invalid", "residence", RESIDENCE, badCountry("residence")),
+                    refusal("country-invalid", "citizenships", CITIZENSHIPS,
+                            "\"citizenships\":[{\"country\":\"QQ\",\"riskClass\":\"LOW\"}]"),
+                    refusal("country-invalid", "birth", BIRTH, badCountry("birth")),
+                    refusal("country-invalid", "loginCountry", "\"loginCountry\":\"AE\"", "\"loginCountry\":\"QQ\""),
+                    refusal("geographic-class-invalid", "residence", RESIDENCE, badClass("residence")),
+                    refusal("geographic-class-invalid", "citizenships", CITIZENSHIPS,
+                            "\"citizenships\":[{\"country\":\"DE\",\"riskClass\":\"NO_SUCH_CLASS\"}]"),
+                    refusal("geographic-class-invalid", "birth", BIRTH, badClass("birth")),
+                    refusal("critical-fact-missing", "sanctionsMatch", "\"sanctionsMatch\":false", "\"sanctionsMatch\":0"),
+                    refusal("critical-fact-missing", "terroristLink", "\"terroristLink\":false", "\"terroristLink\":0"),
+                    refusal("critical-fact-missing", "forgedIdentity", "\"forgedIdentity\":false", "\"forgedIdentity\":0"));
+        }
+
+        private static Set<String> membersOf(JsonNode problem) {
+            var names = new java.util.TreeSet<String>();
+            problem.propertyNames().forEach(names::add);
+            return names;
+        }
+
+        @ParameterizedTest(name = "[{index}] {0} -> field {1}")
+        @MethodSource("tenRefusalsThatNameAField")
+        @DisplayName("each refusal names the request member it is about, as the request schema spells it, and echoes nothing that was sent")
+        void shouldNameTheMemberTheRefusalIsAbout(String type, String field, String member, String replacement)
+                throws Exception {
+            // Given
+            callAs(ActorRole.ONBOARDING_SYSTEM);
+            var number = newNumber();
+            var body = withReplaced(customer(), member, replacement);
+
+            // When
+            var answer = evaluate(number, body);
+
+            // Then
+            assertProblem(answer, 400, type);
+            var problem = JSON.readTree(answer.body());
+            assertThat(problem.path("field").asString("")).as("$.field of %s", answer.body()).isEqualTo(field);
+            assertThat(problem.has("properties")).as("no $.properties member in %s", answer.body()).isFalse();
+            assertThat(membersOf(problem)).as("the members of the problem")
+                    .containsExactlyInAnyOrder("type", "title", "status", "detail", "instance", "field");
+            assertThat(problem.path("status").intValue()).isEqualTo(400);
+            assertThat(problem.path("instance").asString("")).isEqualTo(INSTANCE);
+            assertThat(problem.path("detail").asString("")).as("the constant sentence of the type")
+                    .isEqualTo(switch (type) {
+                        case "country-invalid" -> "A country code is not a valid ISO 3166-1 code.";
+                        case "geographic-class-invalid" -> "A geographic risk class is not recognised.";
+                        default -> "A critical fact answer is missing.";
+                    });
+            assertThat(answer.body()).doesNotContain("QQ").doesNotContain("NO_SUCH_CLASS");
+            assertThat(versionOf(number)).as("a refused evaluation records nothing").isZero();
+        }
+
+        @Test
+        @DisplayName("the first failure in catalogue order is the one refusal: residence and login both invalid is residence")
+        void shouldNameOnlyTheFirstFailure() throws Exception {
+            // Given
+            callAs(ActorRole.ONBOARDING_SYSTEM);
+            var body = withReplaced(withReplaced(customer(), RESIDENCE, badCountry("residence")),
+                    "\"loginCountry\":\"AE\"", "\"loginCountry\":\"QQ\"");
+
+            // When
+            var answer = evaluate(newNumber(), body);
+
+            // Then
+            assertProblem(answer, 400, "country-invalid");
+            assertThat(JSON.readTree(answer.body()).path("field").asString("")).isEqualTo("residence");
+        }
+
+        @Test
+        @DisplayName("a front-office caller sending an invalid country is refused 403, whose problem has no field")
+        void shouldNotSayWhichMemberIsInvalidToACallerWhoMayNotEvaluate() throws Exception {
+            // Given
+            callAs(ActorRole.FRONT_OFFICE);
+            var body = withReplaced(customer(), "\"loginCountry\":\"AE\"", "\"loginCountry\":\"QQ\"");
+
+            // When
+            var answer = evaluate(newNumber(), body);
+
+            // Then
+            assertProblem(answer, 403, "permission-denied");
+            var problem = JSON.readTree(answer.body());
+            assertThat(problem.has("field")).isFalse();
+            assertThat(membersOf(problem)).containsExactlyInAnyOrder("type", "title", "status", "detail", "instance");
+            assertThat(answer.body()).doesNotContain("QQ").doesNotContain("loginCountry");
+        }
+
+        static Stream<Arguments> otherRefusalsOfTheEvaluation() {
+            var eleven = "[" + String.join(",", java.util.Collections.nCopies(11, DE_LOW)) + "]";
+            return Stream.of(
+                    Arguments.of("request-not-readable", "[]"),
+                    Arguments.of("profile-class-not-recognised", customer().replace("POLITICALLY_EXPOSED", "NO_SUCH")),
+                    Arguments.of("no-citizenship", customer().replace(CITIZENSHIPS, "\"citizenships\":[]")),
+                    Arguments.of("too-many-citizenships", customer().replace(CITIZENSHIPS, "\"citizenships\":" + eleven)),
+                    Arguments.of("channel-not-recognised", customer().replace("\"REMOTE\"", "\"NO_SUCH\"")),
+                    Arguments.of("product-request-missing", customer().replace("\"highRiskProductRequest\":true",
+                            "\"highRiskProductRequest\":0")),
+                    Arguments.of("adverse-media-class-not-recognised",
+                            customer().replace("UNCONFIRMED_FINANCIAL_CRIME", "NO_SUCH")));
+        }
+
+        @ParameterizedTest(name = "[{index}] {0}")
+        @MethodSource("otherRefusalsOfTheEvaluation")
+        @DisplayName("every other 400 of the evaluation has no field: its type alone says what is wrong")
+        void shouldGiveNoFieldToAnyOtherRefusal(String type, String body) throws Exception {
+            // Given
+            callAs(ActorRole.ONBOARDING_SYSTEM);
+
+            // When
+            var answer = evaluate(newNumber(), body);
+
+            // Then
+            assertProblem(answer, 400, type);
+            assertThat(membersOf(JSON.readTree(answer.body())))
+                    .containsExactlyInAnyOrder("type", "title", "status", "detail", "instance");
         }
     }
 }

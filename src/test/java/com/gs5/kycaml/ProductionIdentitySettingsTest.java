@@ -6,6 +6,8 @@ import org.springframework.boot.env.YamlPropertySourceLoader;
 import org.springframework.core.io.ClassPathResource;
 
 import java.io.IOException;
+import java.time.Duration;
+import java.util.regex.Pattern;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -43,5 +45,22 @@ class ProductionIdentitySettingsTest {
     @DisplayName("I-08: Spring Security logs at INFO: DEBUG would print request paths, which carry customer numbers")
     void shouldPinSpringSecurityLoggingToInfo() throws IOException {
         assertThat(String.valueOf(shipped("logging.level.org.springframework.security"))).isEqualTo("INFO");
+    }
+
+    @Test
+    @DisplayName("CR-04, SR-09 (D-21): the key cache time-to-live is stated in the shipped file, is positive and is at most PT5M")
+    void shouldPinTheKeyCacheTimeToLiveToFiveMinutesAtMost() throws IOException {
+        // Given
+        var shipped = shipped("app.identity.key-cache-ttl");
+
+        // When
+        assertThat(shipped).as("app.identity.key-cache-ttl in the shipped application.yml").isNotNull();
+        var text = String.valueOf(shipped);
+        var withDefault = Pattern.compile("^\\$\\{[A-Za-z0-9_.]+:([^}]+)}$").matcher(text);
+        var stated = withDefault.matches() ? withDefault.group(1) : text;
+        var ttl = Duration.parse(stated);
+
+        // Then
+        assertThat(ttl).isPositive().isLessThanOrEqualTo(Duration.ofMinutes(5));
     }
 }

@@ -14,11 +14,15 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -121,15 +125,6 @@ class IdentityIT {
     }
 
     @Test
-    @DisplayName("roles of other applications are ignored as long as exactly one role of this service remains")
-    void shouldIgnoreForeignRoles() throws Exception {
-        var claims = TestTokens.claims("MLRO");
-        claims.put("roles", List.of("Directory.Read", "MLRO", "SomeOtherApp.Admin"));
-
-        assertThat(view(KEYS.sign(claims)).statusCode()).isEqualTo(404);
-    }
-
-    @Test
     @DisplayName("a role the token grants decides what is allowed: front office may not view risk (403)")
     void shouldApplyTheRoleFromTheToken() throws Exception {
         assertThat(view(KEYS.sign(TestTokens.claims("FRONT_OFFICE"))).statusCode()).isEqualTo(403);
@@ -168,6 +163,11 @@ class IdentityIT {
                 Arguments.of("two roles of this service (D-15)", signed.apply(c -> with(c, "roles", List.of("AML_ANALYST_L1", "MLRO")))),
                 Arguments.of("no role claim", signed.apply(c -> without(c, "roles"))),
                 Arguments.of("no role of this service", signed.apply(c -> with(c, "roles", List.of("Directory.Read")))),
+                Arguments.of("a role of another application beside one of this service (D-23, SR-02)",
+                        signed.apply(c -> with(c, "roles", List.of("Directory.Read", "MLRO", "SomeOtherApp.Admin")))),
+                Arguments.of("one role of another application beside one of this service, MLRO last (D-23)",
+                        signed.apply(c -> with(c, "roles", List.of("MLRO", "SomeOtherApp.Admin")))),
+                Arguments.of("an empty role list", signed.apply(c -> with(c, "roles", List.of()))),
                 Arguments.of("role not matching exactly", signed.apply(c -> with(c, "roles", List.of("aml_analyst_l2")))),
                 Arguments.of("role claim of the wrong type", signed.apply(c -> with(c, "roles", 7))),
                 Arguments.of("no booking centre", signed.apply(c -> without(c, "booking_centre"))),
@@ -294,5 +294,157 @@ class IdentityIT {
         assertThat(response.statusCode()).as(response.body()).isEqualTo(404);
         assertThat(response.body()).contains("urn:problem-type:risk:request-not-handled")
                 .doesNotContain("resource").doesNotContain("localhost").doesNotContain("C-ID-SECRET");
+    }
+
+    // ------------------------------------------------------------------ review round 2026-11-28 (SR-04, SR-03, CR-03)
+
+    /** What a raw HTTP/1.1 exchange put on the wire: the status line, the header lines but Date, the body bytes. */
+    private record Wire(String statusLine, List<String> headers, String body) {
+    }
+
+    /**
+     * One request on a raw socket, the response read to the end of the connection, so that the framing the
+     * server chose (Content-Length, or chunked) is what is compared, not what an HTTP client makes of it.
+     */
+    private Wire raw(String requestLine, String token, String body) throws IOException {
+        var headers = new StringBuilder();
+        if (token != null) {
+            headers.append("Authorization: Bearer ").append(token).append("\r\n");
+        }
+        if (body != null) {
+            headers.append("Content-Type: application/json\r\nContent-Length: ")
+                    .append(body.getBytes(StandardCharsets.UTF_8).length).append("\r\n");
+        }
+        return exchange(requestLine, headers.toString(), body);
+    }
+
+    private Wire exchange(String requestLine, String headerLines, String body) throws IOException {
+        try (var socket = new Socket("localhost", port)) {
+            socket.setSoTimeout(10_000);
+            var request = requestLine + " HTTP/1.1\r\nHost: localhost:" + port + "\r\nConnection: close\r\n"
+                    + headerLines + "\r\n" + (body == null ? "" : body);
+            socket.getOutputStream().write(request.getBytes(StandardCharsets.UTF_8));
+            socket.getOutputStream().flush();
+            var text = new String(socket.getInputStream().readAllBytes(), StandardCharsets.ISO_8859_1);
+            var split = text.indexOf("\r\n\r\n");
+            assertThat(split).as("a complete response head in: " + text).isPositive();
+            var lines = new ArrayList<>(List.of(text.substring(0, split).split("\r\n")));
+            var statusLine = lines.removeFirst();
+            lines.removeIf(line -> line.regionMatches(true, 0, "Date:", 0, "Date:".length()));
+            lines.sort(String::compareTo);
+            return new Wire(statusLine, lines, text.substring(split + 4));
+        }
+    }
+
+    private static final String VIEW = "GET /api/risk-profiles/C-ID-FRAME";
+
+    @Test
+    @DisplayName("SR-04: every not-identified answer has the same HTTP framing, whoever writes it: no token, forged, garbage, expired, unusable claims")
+    void shouldFrameEveryNotIdentifiedAnswerTheSame() throws Exception {
+        // Given
+        var twoRoles = TestTokens.claims("MLRO");
+        twoRoles.put("roles", List.of("MLRO", "AML_ANALYST_L1"));
+        var expired = TestTokens.claims("MLRO");
+        expired.put("exp", Instant.now().getEpochSecond() - 120);
+
+        // When
+        var noToken = raw(VIEW, null, null);
+
+        // Then
+        assertThat(noToken.statusLine()).isEqualTo("HTTP/1.1 401 ");
+        assertThat(noToken.headers()).anyMatch(h -> h.equalsIgnoreCase("WWW-Authenticate: Bearer"));
+        assertThat(raw(VIEW, STRANGER.sign(TestTokens.claims("MLRO")), null)).as("forged token").isEqualTo(noToken);
+        assertThat(raw(VIEW, "not-a-jwt", null)).as("garbage token").isEqualTo(noToken);
+        assertThat(raw(VIEW, KEYS.sign(expired), null)).as("expired token").isEqualTo(noToken);
+        assertThat(raw(VIEW, KEYS.sign(twoRoles), null)).as("valid token, unusable claims").isEqualTo(noToken);
+    }
+
+    @Test
+    @DisplayName("SR-04: the same framing on the other three routes, with a token the resource server refuses and with none")
+    void shouldFrameTheNotIdentifiedAnswerTheSameOnEveryRoute() throws Exception {
+        var reference = raw(VIEW, null, null);
+        var forged = STRANGER.sign(TestTokens.claims("MLRO"));
+
+        for (var route : List.of("GET /api/risk-profiles/C-ID-FRAME/front-office-status",
+                "POST /api/risk-profiles/C-ID-FRAME/evaluations", "POST /api/risk-profiles/C-ID-FRAME/decisions")) {
+            assertThat(raw(route, null, "{}")).as("no token, " + route).isEqualTo(reference);
+            assertThat(raw(route, forged, "{}")).as("forged token, " + route).isEqualTo(reference);
+        }
+    }
+
+    static Stream<String> requestsToARouteThatTheRouteDoesNotTake() {
+        return Stream.of(
+                "OPTIONS /api/risk-profiles/C-ID-FRAME",
+                "OPTIONS /api/risk-profiles/C-ID-FRAME/evaluations",
+                "OPTIONS /api/risk-profiles/C-ID-FRAME/decisions",
+                "OPTIONS /api/risk-profiles/C-ID-FRAME/front-office-status",
+                "GET /api/risk-profiles/C-ID-FRAME/evaluations", "PUT /api/risk-profiles/C-ID-FRAME/evaluations",
+                "DELETE /api/risk-profiles/C-ID-FRAME/evaluations", "PATCH /api/risk-profiles/C-ID-FRAME/evaluations",
+                "GET /api/risk-profiles/C-ID-FRAME/decisions", "PUT /api/risk-profiles/C-ID-FRAME/decisions",
+                "DELETE /api/risk-profiles/C-ID-FRAME/decisions", "PATCH /api/risk-profiles/C-ID-FRAME/decisions",
+                "POST /api/risk-profiles/C-ID-FRAME", "PUT /api/risk-profiles/C-ID-FRAME",
+                "DELETE /api/risk-profiles/C-ID-FRAME", "PATCH /api/risk-profiles/C-ID-FRAME",
+                "POST /api/risk-profiles/C-ID-FRAME/front-office-status",
+                "PUT /api/risk-profiles/C-ID-FRAME/front-office-status",
+                "DELETE /api/risk-profiles/C-ID-FRAME/front-office-status",
+                "PATCH /api/risk-profiles/C-ID-FRAME/front-office-status");
+    }
+
+    @ParameterizedTest(name = "no token: {0}")
+    @MethodSource("requestsToARouteThatTheRouteDoesNotTake")
+    @DisplayName("CR-03, SR-03 (D-36): OPTIONS, or a method the route does not take, with no token is the constant 401, framed like every other")
+    void shouldAnswerTheConstantNotIdentifiedWhenNoTokenUsesAMethodTheRouteDoesNotTake(String request) throws Exception {
+        var constant = raw(VIEW, null, null);
+
+        var answer = raw(request, null, request.startsWith("POST") || request.startsWith("PUT")
+                || request.startsWith("PATCH") ? "{}" : null);
+
+        assertThat(constant.statusLine()).isEqualTo("HTTP/1.1 401 ");
+        assertThat(answer).isEqualTo(constant);
+    }
+
+    @Test
+    @DisplayName("SR-03: a CORS preflight with no token is the constant 401 too")
+    void shouldAnswerAPreflightWithNoTokenWithTheConstantNotIdentified() throws Exception {
+        var constant = raw(VIEW, null, null);
+
+        var preflight = exchange("OPTIONS /api/risk-profiles/C-ID-FRAME/evaluations",
+                "Origin: https://attacker.example\r\nAccess-Control-Request-Method: POST\r\n", null);
+
+        assertThat(preflight).isEqualTo(constant);
+    }
+
+    @ParameterizedTest(name = "valid token: {0}")
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"DELETE /api/risk-profiles/C-ID-FRAME",
+            "GET /api/risk-profiles/C-ID-FRAME/evaluations", "PUT /api/risk-profiles/C-ID-FRAME/decisions"})
+    @DisplayName("SR-03, as before: with a valid token a method the route does not take is still the constant request-not-handled (405)")
+    void shouldKeepAnsweringAWrongMethodWithAValidTokenAsNotHandled(String request) throws Exception {
+        var answer = raw(request, KEYS.sign(TestTokens.claims("AML_ANALYST_L2")), null);
+
+        assertThat(answer.statusLine()).isEqualTo("HTTP/1.1 405 ");
+        assertThat(answer.body()).contains("urn:problem-type:risk:request-not-handled");
+    }
+
+    @ParameterizedTest(name = "no token: {0}")
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"GET /nothing-here", "GET /api/risk-profiles",
+            "GET /api/risk-profiles/C-ID-FRAME/unknown", "POST /api/risk-profiles/C-ID-FRAME/evaluations/extra"})
+    @DisplayName("SR-03, as before: an unknown path stays the constant 404 for a caller with no token (it is no route)")
+    void shouldKeepAnsweringAnUnknownPathAsNotHandled(String request) throws Exception {
+        var answer = raw(request, null, request.startsWith("POST") ? "{}" : null);
+
+        assertThat(answer.statusLine()).isEqualTo("HTTP/1.1 404 ");
+        assertThat(answer.body()).contains("urn:problem-type:risk:request-not-handled");
+    }
+
+    @Test
+    @DisplayName("D-36, as before: TRACE and OPTIONS * stay the container's refusals; they are not the not-identified answer")
+    void shouldLeaveTraceAndOptionsStarToTheContainer() throws Exception {
+        var trace = raw("TRACE /api/risk-profiles/C-ID-FRAME", null, null);
+        var star = raw("OPTIONS *", null, null);
+
+        assertThat(trace.statusLine()).isEqualTo("HTTP/1.1 405 ");
+        assertThat(trace.body()).doesNotContain("caller-not-identified");
+        assertThat(star.statusLine()).doesNotContain("401");
+        assertThat(star.body()).doesNotContain("caller-not-identified");
     }
 }

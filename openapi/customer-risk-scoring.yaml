@@ -2,7 +2,7 @@ openapi: 3.1.0
 
 info:
   title: Customer risk scoring
-  version: 0.1.0
+  version: 0.2.0
   summary: Evaluate a bank customer's money-laundering and terrorist-financing risk, and record compliance decisions on it.
   description: |
     **Draft for the product owner's approval.** This contract describes the `risk` module as implemented
@@ -16,19 +16,31 @@ info:
     ## Identity
 
     Every operation needs an identified caller: a booking centre, an identity and a role, together
-    (BR-01). **No identity source has been chosen yet, so today every call is answered 401.** How a
-    caller proves who they are is therefore not part of this contract, and no security scheme is
-    declared. A caller whose booking centre is not one of the centres in scope (US, GB, DE; D-06) is
-    not identified either, on every route. The booking centre always comes from the caller, never from
-    the request.
+    (BR-01). The caller proves who they are with an OAuth 2.0 bearer access token, a signed JWT (RS256)
+    of the bank's identity provider, in the `Authorization: Bearer <token>` header (security scheme
+    `bearerAuth`, D-13). A token in the query string or in a form body is not read. The token must be
+    valid (signature, `iss`, `aud`, `exp`, `nbf`) and must name exactly one booking centre, one identity
+    and one role of this service: a role claim that holds any other value, beside that role or instead
+    of it, a role of another application included, identifies nobody (D-15, D-23). A booking centre that
+    is not one of the centres in scope (US, GB, DE; D-06) identifies nobody either. The booking centre
+    always comes from the token, never from the request.
+
+    Every one of those failures, and a request with no token at all, gets the **same** answer on every
+    route: 401, the problem `caller-not-identified`, `instance` `/api/risk-profiles`,
+    `Cache-Control: no-store` and `WWW-Authenticate: Bearer`, written with the same HTTP framing. It
+    never says why. A request with no authenticated bearer token that uses `OPTIONS`, or a method the
+    route does not take, gets that 401 too (D-24, D-36), before any routing. `TRACE` and `OPTIONS *` are
+    refused by the container (D-36) and are outside this contract.
 
     ## The order of judgement
 
     Each operation judges a request in a fixed order, and the first failure found is the one refusal
-    returned. In particular the role is judged before any input is read (BR-03), so a caller who may
-    not perform an operation learns nothing about whether its input was valid or whether the customer
-    exists. A customer of another booking centre and a customer who does not exist get the same 404
-    (BR-04). Each operation lists its own order.
+    returned. The caller is identified first (BR-01). After that, an evaluation and the two views judge
+    the role before any input is read (BR-03), so a caller who may not perform the operation learns
+    nothing about whether its input was valid or whether the customer exists. A decision is the
+    exception: the role it needs depends on its `kind`, so its body is read (413, 400) before the role
+    is judged (BR-37, D-08). A customer of another booking centre and a customer who does not exist get
+    the same 404 (BR-04). Each operation lists its own order.
 
     ## Refusals
 
@@ -38,11 +50,23 @@ info:
     path, so it never echoes the customer number. A refused operation records nothing and announces
     nothing (BR-42).
 
-    Outside the four operations (an unknown path, a method a route does not take), the service answers
-    with the same problem shape, `type` `urn:problem-type:risk:request-not-handled`, the container's
-    status (404, 405 with an `Allow` header, ...) and `instance` `/api/risk-profiles`. Paths that Tomcat
-    itself refuses before the service sees them (an encoded NUL, `/` or `\`, invalid UTF-8) get
-    Tomcat's own 400 in `text/html`, outside this contract.
+    Three refusals of the evaluation also carry `field`, the request member they are about:
+    `country-invalid`, `geographic-class-invalid` and `critical-fact-missing` (BR-08, BR-09, BR-12). It is
+    one of the member names listed in the schemas (`residence`, `citizenships`, `birth`, `loginCountry`,
+    `sanctionsMatch`, `terroristLink`, `forgedIdentity`), never the value that was sent. No other problem
+    has it.
+
+    Outside the four operations, a caller who is identified gets the same problem shape with `type`
+    `urn:problem-type:risk:request-not-handled`, the container's status (404 for an unknown path, 405
+    with an `Allow` header for a method a route does not take) and `instance` `/api/risk-profiles`. A
+    request with no authenticated bearer token gets that answer only for an unknown path; on one of the
+    four routes it gets the constant 401 (see Identity). A path the HTTP firewall refuses (`//`, a `.` or
+    `..` segment) gets 400 with the same `request-not-handled` problem, for everyone, before any caller
+    is identified (D-26). Paths that Tomcat itself refuses before the service sees them (an encoded NUL,
+    `/` or `\`, invalid UTF-8) get Tomcat's own 400 in `text/html`, outside this contract. An empty
+    customer number (`//evaluations`) is refused by the firewall as above (and `/;/evaluations` is an
+    unknown path, 404), so it never reaches the evaluation: the problem `customer-number-missing` is not
+    seen over HTTP.
 
     ## Reading requests
 
@@ -58,12 +82,16 @@ info:
 
     Every response carries `Cache-Control: no-store`. Scores, weights, the multiplier and the
     thresholds are decimals with exactly two places (for example `51.00`); read them as decimals, not
-    as binary floating point. Moments are UTC, ISO 8601.
+    as binary floating point. Moments are UTC, ISO 8601, to the microsecond at most. A response has
+    exactly the members listed here.
 
     ## Data classification
 
     Everything in the compliance view is confidential: revealing it is tipping-off (FATF Recommendation
     21). The front-office status reveals nothing about risk (BR-40, BR-41).
+
+security:
+  - bearerAuth: []
 
 tags:
   - name: Evaluation
@@ -147,7 +175,10 @@ paths:
                 customerNumber: C-3
                 version: 1
         '400':
-          description: The request is not readable, or an input breaks its rule (BR-06 to BR-12, D-10, D-12).
+          description: |
+            The request is not readable, or an input breaks its rule (BR-06 to BR-12, D-10, D-12).
+            `country-invalid`, `geographic-class-invalid` and `critical-fact-missing` name the member in
+            `field`.
           headers:
             Cache-Control:
               $ref: '#/components/headers/NoStore'
@@ -170,6 +201,16 @@ paths:
                     status: 400
                     detail: A country code is not a valid ISO 3166-1 code.
                     instance: /api/risk-profiles/evaluations
+                    field: loginCountry
+                geographicClassInvalid:
+                  summary: For example `"residence":{"country":"DE","riskClass":"HIGH"}`
+                  value:
+                    type: urn:problem-type:risk:geographic-class-invalid
+                    title: Bad Request
+                    status: 400
+                    detail: A geographic risk class is not recognised.
+                    instance: /api/risk-profiles/evaluations
+                    field: residence
                 criticalFactMissing:
                   summary: For example `"terroristLink":0`, which is not a boolean
                   value:
@@ -178,11 +219,19 @@ paths:
                     status: 400
                     detail: A critical fact answer is missing.
                     instance: /api/risk-profiles/evaluations
+                    field: terroristLink
         '401':
-          description: The caller is not identified (BR-01). Today, every call.
+          description: |
+            The caller is not identified (BR-01): no token, a token that is not valid, or one whose claims
+            do not name exactly one identity, one role of this service and one booking centre in scope
+            (D-15, D-16, D-23). One constant answer whatever the cause, with the same HTTP framing. Also
+            the answer to `OPTIONS`, or a method the route does not take, with no authenticated bearer
+            token (D-24, D-36).
           headers:
             Cache-Control:
               $ref: '#/components/headers/NoStore'
+            WWW-Authenticate:
+              $ref: '#/components/headers/BearerChallenge'
           content:
             application/problem+json:
               schema:
@@ -192,7 +241,7 @@ paths:
                 title: Unauthorized
                 status: 401
                 detail: The caller could not be identified.
-                instance: /api/risk-profiles/evaluations
+                instance: /api/risk-profiles
         '403':
           description: The caller's role may not evaluate (BR-02). Decided before the body is read.
           headers:
@@ -321,10 +370,17 @@ paths:
                     detail: The version viewed is not a valid version.
                     instance: /api/risk-profiles/decisions
         '401':
-          description: The caller is not identified (BR-01). Today, every call.
+          description: |
+            The caller is not identified (BR-01): no token, a token that is not valid, or one whose claims
+            do not name exactly one identity, one role of this service and one booking centre in scope
+            (D-15, D-16, D-23). One constant answer whatever the cause, with the same HTTP framing. Also
+            the answer to `OPTIONS`, or a method the route does not take, with no authenticated bearer
+            token (D-24, D-36).
           headers:
             Cache-Control:
               $ref: '#/components/headers/NoStore'
+            WWW-Authenticate:
+              $ref: '#/components/headers/BearerChallenge'
           content:
             application/problem+json:
               schema:
@@ -334,9 +390,9 @@ paths:
                 title: Unauthorized
                 status: 401
                 detail: The caller could not be identified.
-                instance: /api/risk-profiles/decisions
+                instance: /api/risk-profiles
         '403':
-          description: The caller's role may not record this kind of decision (BR-02, D-08).
+          description: The caller's role may not record this kind of decision (BR-02, D-08). Judged after the body is read, because the role depends on its `kind` (BR-37).
           headers:
             Cache-Control:
               $ref: '#/components/headers/NoStore'
@@ -510,10 +566,10 @@ paths:
                     latestDecision:
                       kind: FREEZE_ASSETS
                       decidedBy: actor-aml_analyst_l2
-                      decidedAt: '2026-11-27T21:52:53.811650917Z'
+                      decidedAt: '2026-11-27T21:52:53.811650Z'
                       justification: Analyst reviewed the alert and the documents
                       versionTaken: 1
-                    evaluatedAt: '2026-11-27T21:52:53.552411Z'
+                    evaluatedAt: '2026-11-27T21:52:53.552410Z'
                     version: 2
                 sanctionsMatch:
                   summary: Spec example E7, a critical fact in force
@@ -556,13 +612,20 @@ paths:
                       criticalFacts: [SANCTIONS_MATCH]
                       nonProfitFloorApplied: false
                     latestDecision: null
-                    evaluatedAt: '2026-11-27T21:52:53.625363094Z'
+                    evaluatedAt: '2026-11-27T21:52:53.625363Z'
                     version: 1
         '401':
-          description: The caller is not identified (BR-01). Today, every call.
+          description: |
+            The caller is not identified (BR-01): no token, a token that is not valid, or one whose claims
+            do not name exactly one identity, one role of this service and one booking centre in scope
+            (D-15, D-16, D-23). One constant answer whatever the cause, with the same HTTP framing. Also
+            the answer to `OPTIONS`, or a method the route does not take, with no authenticated bearer
+            token (D-24, D-36).
           headers:
             Cache-Control:
               $ref: '#/components/headers/NoStore'
+            WWW-Authenticate:
+              $ref: '#/components/headers/BearerChallenge'
           content:
             application/problem+json:
               schema:
@@ -572,7 +635,7 @@ paths:
                 title: Unauthorized
                 status: 401
                 detail: The caller could not be identified.
-                instance: /api/risk-profiles/compliance-view
+                instance: /api/risk-profiles
         '403':
           description: The caller's role may not read the compliance view (BR-02, BR-39).
           headers:
@@ -644,10 +707,17 @@ paths:
                     status: ACTIVE
                     message: Account active – no operational restrictions.
         '401':
-          description: The caller is not identified (BR-01). Today, every call.
+          description: |
+            The caller is not identified (BR-01): no token, a token that is not valid, or one whose claims
+            do not name exactly one identity, one role of this service and one booking centre in scope
+            (D-15, D-16, D-23). One constant answer whatever the cause, with the same HTTP framing. Also
+            the answer to `OPTIONS`, or a method the route does not take, with no authenticated bearer
+            token (D-24, D-36).
           headers:
             Cache-Control:
               $ref: '#/components/headers/NoStore'
+            WWW-Authenticate:
+              $ref: '#/components/headers/BearerChallenge'
           content:
             application/problem+json:
               schema:
@@ -657,7 +727,7 @@ paths:
                 title: Unauthorized
                 status: 401
                 detail: The caller could not be identified.
-                instance: /api/risk-profiles/front-office-status
+                instance: /api/risk-profiles
         '404':
           description: No risk profile of this customer number in the caller's booking centre (BR-04).
           headers:
@@ -689,6 +759,18 @@ components:
       schema:
         $ref: '#/components/schemas/CustomerNumber'
 
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        An access token of the bank's identity provider (Entra ID): a signed JWT, RS256, whose `aud` is
+        this API's application (client) id (`accessTokenAcceptedVersion` 2 in the app registration) and
+        whose `iss` is the configured issuer. It carries the identity, exactly one role of this service
+        and one booking centre, in claims whose names are configuration (D-14). Sent in the
+        `Authorization` header only.
+
   headers:
     NoStore:
       description: Always `no-store`. No answer of this service may be kept by a browser or a proxy.
@@ -696,6 +778,12 @@ components:
       schema:
         type: string
         const: no-store
+    BearerChallenge:
+      description: Always the bare `Bearer` challenge, with no error, no description and no realm.
+      required: true
+      schema:
+        type: string
+        const: Bearer
 
   schemas:
     CustomerNumber:
@@ -827,6 +915,7 @@ components:
           description: The `version` of the compliance view the deciding person was looking at (BR-33).
 
     RiskVersionResponse:
+      unevaluatedProperties: false
       type: object
       required: [customerNumber, version]
       properties:
@@ -867,6 +956,7 @@ components:
       enum: [US, GB, DE]
 
     JurisdictionPolicy:
+      unevaluatedProperties: false
       type: object
       description: The policy this evaluation applied, recorded with it (BR-19, BR-27).
       required:
@@ -913,6 +1003,7 @@ components:
       enum: [GEOGRAPHIC, CUSTOMER_PROFILE, ADVERSE_MEDIA, PRODUCTS_AND_CHANNELS]
 
     CategoryContribution:
+      unevaluatedProperties: false
       type: object
       required: [category, points, weight, contribution]
       properties:
@@ -951,6 +1042,7 @@ components:
         - CRITICAL_FACT:FORGED_IDENTITY
 
     Explanation:
+      unevaluatedProperties: false
       type: object
       description: |
         Why the total is what it is (BR-26). The total recomputes from this alone: the sum of the
@@ -1002,7 +1094,14 @@ components:
           type: boolean
           description: Whether BR-25 raised the evaluated track to Orange.
 
+    Moment:
+      type: string
+      format: date-time
+      pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?Z$'
+      description: A UTC moment, to the microsecond at most.
+
     DecisionRecord:
+      unevaluatedProperties: false
       type: object
       description: The latest compliance decision (BR-38).
       required: [kind, decidedBy, decidedAt, justification, versionTaken]
@@ -1013,8 +1112,9 @@ components:
           type: string
           description: The identity of the deciding caller.
         decidedAt:
-          type: string
-          format: date-time
+          allOf:
+            - $ref: '#/components/schemas/Moment'
+          description: When the decision was recorded.
         justification:
           type: string
         versionTaken:
@@ -1024,6 +1124,7 @@ components:
           description: The version the decision was taken on.
 
     ComplianceRiskView:
+      unevaluatedProperties: false
       type: object
       description: The current state of a customer's risk profile. Confidential (BR-43).
       required:
@@ -1073,8 +1174,8 @@ components:
             - $ref: '#/components/schemas/DecisionRecord'
             - type: 'null'
         evaluatedAt:
-          type: string
-          format: date-time
+          allOf:
+            - $ref: '#/components/schemas/Moment'
           description: The moment of the latest evaluation.
         version:
           type: integer
@@ -1083,6 +1184,7 @@ components:
           description: Quote it as `versionViewed` when deciding (BR-33).
 
     FrontOfficeStatusView:
+      unevaluatedProperties: false
       type: object
       description: |
         `ACTIVE` always comes with "Account active – no operational restrictions.", and
@@ -1130,6 +1232,7 @@ components:
             - /api/risk-profiles
 
     CallerNotIdentifiedProblem:
+      unevaluatedProperties: false
       allOf:
         - $ref: '#/components/schemas/Problem'
         - properties:
@@ -1137,8 +1240,11 @@ components:
               const: urn:problem-type:risk:caller-not-identified
             status:
               const: 401
+            instance:
+              const: /api/risk-profiles
 
     PermissionDeniedProblem:
+      unevaluatedProperties: false
       allOf:
         - $ref: '#/components/schemas/Problem'
         - properties:
@@ -1149,6 +1255,7 @@ components:
       description: '`detail` names the caller''s own role, which identifies nobody.'
 
     CustomerNotFoundProblem:
+      unevaluatedProperties: false
       allOf:
         - $ref: '#/components/schemas/Problem'
         - properties:
@@ -1158,6 +1265,7 @@ components:
               const: 404
 
     RequestTooLargeProblem:
+      unevaluatedProperties: false
       allOf:
         - $ref: '#/components/schemas/Problem'
         - properties:
@@ -1167,28 +1275,81 @@ components:
               const: 413
 
     EvaluationInputProblem:
+      description: Every 400 of the evaluation; `type` decides which branch applies.
+      oneOf:
+        - $ref: '#/components/schemas/EvaluationGeneralInputProblem'
+        - $ref: '#/components/schemas/CountryInvalidProblem'
+        - $ref: '#/components/schemas/GeographicClassInvalidProblem'
+        - $ref: '#/components/schemas/CriticalFactMissingProblem'
+
+    EvaluationGeneralInputProblem:
+      description: A 400 of the evaluation whose `type` alone says what is wrong. It has no `field`.
       allOf:
         - $ref: '#/components/schemas/Problem'
-        - properties:
-            type:
-              enum:
-                - urn:problem-type:risk:request-not-readable
-                - urn:problem-type:risk:customer-number-missing
-                - urn:problem-type:risk:customer-number-too-long
-                - urn:problem-type:risk:customer-number-control-character
-                - urn:problem-type:risk:profile-class-not-recognised
-                - urn:problem-type:risk:country-invalid
-                - urn:problem-type:risk:no-citizenship
-                - urn:problem-type:risk:too-many-citizenships
-                - urn:problem-type:risk:geographic-class-invalid
-                - urn:problem-type:risk:channel-not-recognised
-                - urn:problem-type:risk:product-request-missing
-                - urn:problem-type:risk:adverse-media-class-not-recognised
-                - urn:problem-type:risk:critical-fact-missing
-            status:
-              const: 400
+      properties:
+        type:
+          enum:
+            - urn:problem-type:risk:request-not-readable
+            - urn:problem-type:risk:customer-number-missing
+            - urn:problem-type:risk:customer-number-too-long
+            - urn:problem-type:risk:customer-number-control-character
+            - urn:problem-type:risk:profile-class-not-recognised
+            - urn:problem-type:risk:no-citizenship
+            - urn:problem-type:risk:too-many-citizenships
+            - urn:problem-type:risk:channel-not-recognised
+            - urn:problem-type:risk:product-request-missing
+            - urn:problem-type:risk:adverse-media-class-not-recognised
+        status:
+          const: 400
+      unevaluatedProperties: false
+
+    CountryInvalidProblem:
+      description: BR-08. `field` names the request member whose country is missing or not valid.
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+      required: [field]
+      properties:
+        type:
+          const: urn:problem-type:risk:country-invalid
+        status:
+          const: 400
+        field:
+          type: string
+          enum: [residence, citizenships, birth, loginCountry]
+      unevaluatedProperties: false
+
+    GeographicClassInvalidProblem:
+      description: BR-09. `field` names the request member whose geographic risk class is missing or not recognised.
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+      required: [field]
+      properties:
+        type:
+          const: urn:problem-type:risk:geographic-class-invalid
+        status:
+          const: 400
+        field:
+          type: string
+          enum: [residence, citizenships, birth]
+      unevaluatedProperties: false
+
+    CriticalFactMissingProblem:
+      description: BR-12. `field` names the critical fact whose answer is missing or is not true or false.
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+      required: [field]
+      properties:
+        type:
+          const: urn:problem-type:risk:critical-fact-missing
+        status:
+          const: 400
+        field:
+          type: string
+          enum: [sanctionsMatch, terroristLink, forgedIdentity]
+      unevaluatedProperties: false
 
     EvaluationConflictProblem:
+      unevaluatedProperties: false
       allOf:
         - $ref: '#/components/schemas/Problem'
         - properties:
@@ -1198,6 +1359,7 @@ components:
               const: 409
 
     DecisionInputProblem:
+      unevaluatedProperties: false
       allOf:
         - $ref: '#/components/schemas/Problem'
         - properties:
@@ -1214,6 +1376,7 @@ components:
               const: 400
 
     DecisionConflictProblem:
+      unevaluatedProperties: false
       allOf:
         - $ref: '#/components/schemas/Problem'
         - properties:
@@ -1225,6 +1388,7 @@ components:
               const: 409
 
     DecisionRuleProblem:
+      unevaluatedProperties: false
       allOf:
         - $ref: '#/components/schemas/Problem'
         - properties:

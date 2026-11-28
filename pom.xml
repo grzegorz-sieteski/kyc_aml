@@ -29,6 +29,8 @@
           zero classes is worse than no suite, so treat a downgrade here as a breaking change.
         -->
         <archunit.version>1.5.1</archunit.version>
+        <!-- 3.x is the line that runs on Jackson 3 (tools.jackson); 2.x and 1.x need com.fasterxml databind. -->
+        <json-schema-validator.version>3.0.9</json-schema-validator.version>
         <jspecify.version>1.0.0</jspecify.version>
         <!--
           Compile-time null-safety. @NullMarked (JSpecify) on every package says "non-null by
@@ -142,6 +144,22 @@
             <groupId>com.tngtech.archunit</groupId>
             <artifactId>archunit-junit5</artifactId>
             <version>${archunit.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <!--
+          API contract test (design addendum 2026-11-28, C): validates the service's answers against
+          openapi/customer-risk-scoring.yaml (OpenAPI 3.1, JSON Schema 2020-12). 3.x is the Jackson 3 line.
+        -->
+        <dependency>
+            <groupId>com.networknt</groupId>
+            <artifactId>json-schema-validator</artifactId>
+            <version>${json-schema-validator.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <!-- Read by the contract test (YAMLMapper); version from Boot's jackson-bom. -->
+        <dependency>
+            <groupId>tools.jackson.dataformat</groupId>
+            <artifactId>jackson-dataformat-yaml</artifactId>
             <scope>test</scope>
         </dependency>
     </dependencies>

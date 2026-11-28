@@ -5,9 +5,12 @@ import com.gs5.kycaml.shared.kernel.Result;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.math.BigDecimal;
 import java.time.Clock;
+import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
 
@@ -15,6 +18,7 @@ import static com.gs5.kycaml.risk.domain.RiskFixtures.NOW;
 import static com.gs5.kycaml.risk.domain.RiskFixtures.ONBOARDING_IN_DE;
 import static com.gs5.kycaml.risk.domain.RiskFixtures.ONBOARDING_IN_UNKNOWN_CENTRE;
 import static com.gs5.kycaml.risk.domain.RiskFixtures.ONBOARDING_IN_US;
+import static com.gs5.kycaml.risk.domain.RecordedMoments.NEW_YEAR;
 import static com.gs5.kycaml.risk.domain.RiskFixtures.rated;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -206,5 +210,75 @@ class EvaluateCustomerRiskUseCaseTest {
                 .doesNotContain("onboarding-01");
         assertThat(repository.recordedFacts().getFirst().toString()).doesNotContain("C-1000")
                 .doesNotContain("onboarding-01");
+    }
+
+    // ------------------------------------------------------------------ OAS-02: one precision for moments
+
+    private EvaluateCustomerRiskUseCase useCaseAt(Instant reading) {
+        return new EvaluateCustomerRiskUseCase(repository, new StaticBookingCentres(),
+                new FixedRiskProfileIdGenerator(), Clock.fixed(reading, ZoneOffset.UTC));
+    }
+
+    @ParameterizedTest(name = "[{index}] clock {0} is recorded as {1}")
+    @MethodSource("com.gs5.kycaml.risk.domain.RecordedMoments#readings")
+    @DisplayName("I-2: a first evaluation records its moment truncated to the microsecond, in the profile, the fact and the event")
+    void shouldRecordAFirstEvaluationToTheMicrosecond(Instant reading, Instant recorded) {
+        // Given
+        var command = RiskFixtures.parsed(employed("C-1000", false));
+
+        // When
+        useCaseAt(reading).execute(ONBOARDING_IN_DE, command);
+
+        // Then
+        var stored = repository.stored(StaticBookingCentres.DE_CENTRE, "C-1000").orElseThrow();
+        assertThat(stored.evaluatedAt()).isEqualTo(recorded);
+        assertThat(stored.updatedAt()).isEqualTo(recorded);
+        var fact = (RecordedFact.EvaluationFact) repository.recordedFacts().getFirst();
+        assertThat(fact.recordedAt()).isEqualTo(recorded);
+        var event = (RiskDomainEvent.CustomerRiskEvaluated) repository.announcedEvents().getFirst();
+        assertThat(event.occurredAt()).isEqualTo(recorded);
+    }
+
+    @ParameterizedTest(name = "[{index}] clock {0} is recorded as {1}")
+    @MethodSource("com.gs5.kycaml.risk.domain.RecordedMoments#readings")
+    @DisplayName("I-2: a re-evaluation records its moment truncated to the microsecond, in the profile, the fact and the event")
+    void shouldRecordAReevaluationToTheMicrosecond(Instant reading, Instant recorded) {
+        // Given
+        useCaseAt(NOW).execute(ONBOARDING_IN_DE, RiskFixtures.parsed(employed("C-1000", false)));
+
+        // When
+        useCaseAt(reading).execute(ONBOARDING_IN_DE, RiskFixtures.parsed(exposed("C-1000")));
+
+        // Then
+        var stored = repository.stored(StaticBookingCentres.DE_CENTRE, "C-1000").orElseThrow();
+        assertThat(stored.version()).isEqualTo(2L);
+        assertThat(stored.evaluatedAt()).isEqualTo(recorded);
+        assertThat(stored.updatedAt()).isEqualTo(recorded);
+        var fact = (RecordedFact.EvaluationFact) repository.recordedFacts().get(1);
+        assertThat(fact.recordedAt()).isEqualTo(recorded);
+        var event = (RiskDomainEvent.CustomerRiskEvaluated) repository.announcedEvents().get(1);
+        assertThat(event.occurredAt()).isEqualTo(recorded);
+    }
+
+    @Test
+    @DisplayName("I-6: a reading 300 ns before the new year is never recorded in the new year, whichever evaluation it is")
+    void shouldNotRecordAnEvaluationInTheNextYear() {
+        // Given
+        var beforeNewYear = RecordedMoments.T4;
+
+        // When
+        useCaseAt(beforeNewYear).execute(ONBOARDING_IN_DE, RiskFixtures.parsed(employed("C-1", false)));
+        useCaseAt(NOW).execute(ONBOARDING_IN_DE, RiskFixtures.parsed(employed("C-2", false)));
+        useCaseAt(beforeNewYear).execute(ONBOARDING_IN_DE, RiskFixtures.parsed(exposed("C-2")));
+
+        // Then
+        assertThat(repository.stored(StaticBookingCentres.DE_CENTRE, "C-1").orElseThrow().evaluatedAt())
+                .isBefore(NEW_YEAR);
+        assertThat(repository.stored(StaticBookingCentres.DE_CENTRE, "C-2").orElseThrow().evaluatedAt())
+                .isBefore(NEW_YEAR);
+        assertThat(repository.recordedFacts()).allSatisfy(fact ->
+                assertThat(((RecordedFact.EvaluationFact) fact).recordedAt()).isBefore(NEW_YEAR).isBeforeOrEqualTo(RecordedMoments.T4));
+        assertThat(repository.announcedEvents()).allSatisfy(event ->
+                assertThat(event.occurredAt()).isBefore(NEW_YEAR).isBeforeOrEqualTo(RecordedMoments.T4));
     }
 }

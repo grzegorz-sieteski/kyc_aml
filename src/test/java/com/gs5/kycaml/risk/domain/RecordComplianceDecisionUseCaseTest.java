@@ -6,11 +6,18 @@ import com.gs5.kycaml.shared.kernel.Result;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.time.Clock;
+import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
 
+import static com.gs5.kycaml.risk.domain.RecordedMoments.NEW_YEAR;
+import static com.gs5.kycaml.risk.domain.RecordedMoments.R1;
+import static com.gs5.kycaml.risk.domain.RecordedMoments.T1;
+import static com.gs5.kycaml.risk.domain.RecordedMoments.T4;
 import static com.gs5.kycaml.risk.domain.RiskFixtures.L1_IN_DE;
 import static com.gs5.kycaml.risk.domain.RiskFixtures.L2_IN_DE;
 import static com.gs5.kycaml.risk.domain.RiskFixtures.MLRO_IN_DE;
@@ -365,4 +372,75 @@ class RecordComplianceDecisionUseCaseTest {
         assertThat(repository.recordedFacts()).hasSize(1);
     }
 
+    // ------------------------------------------------------------------ OAS-02: one precision for moments
+
+    private void evaluateAt(Instant reading, RawEvaluateCustomerRisk raw) {
+        new EvaluateCustomerRiskUseCase(repository, new StaticBookingCentres(), new FixedRiskProfileIdGenerator(),
+                Clock.fixed(reading, ZoneOffset.UTC)).execute(ONBOARDING_IN_DE, RiskFixtures.parsed(raw));
+    }
+
+    private Result<RiskProfileVersion, RecordComplianceDecisionError> decideAt(
+            Instant reading, DecisionKind kind, long versionViewed) {
+        return new RecordComplianceDecisionUseCase(repository, new FixedRiskProfileIdGenerator(),
+                Clock.fixed(reading, ZoneOffset.UTC)).execute(L2_IN_DE, decision("C-1", kind, versionViewed));
+    }
+
+    @ParameterizedTest(name = "[{index}] clock {0} is recorded as {1}")
+    @MethodSource("com.gs5.kycaml.risk.domain.RecordedMoments#readings")
+    @DisplayName("I-2: a decision records its moment truncated to the microsecond, in the profile, the fact and the event")
+    void shouldRecordADecisionToTheMicrosecond(Instant reading, Instant recorded) {
+        // Given
+        evaluateAt(T1, new RawEvaluateCustomerRisk("C-1", "POLITICALLY_EXPOSED", DE_LOW,
+                List.of(rated("AE", "LOW")), DE_LOW, "AE", "REMOTE", true, "UNCONFIRMED_FINANCIAL_CRIME",
+                false, false, false));
+
+        // When
+        var result = decideAt(reading, DecisionKind.ESCALATE_EDD, 1L);
+
+        // Then
+        assertThat(result).isEqualTo(Result.success(new RiskProfileVersion(2L)));
+        var profile = stored("C-1");
+        assertThat(profile.updatedAt()).isEqualTo(recorded);
+        assertThat(profile.latestDecision().decidedAt()).isEqualTo(recorded);
+        var fact = (RecordedFact.DecisionFact) repository.recordedFacts().get(1);
+        assertThat(fact.decision().decidedAt()).isEqualTo(recorded);
+        var event = (RiskDomainEvent.ComplianceDecisionRecorded) repository.announcedEvents().get(1);
+        assertThat(event.occurredAt()).isEqualTo(recorded);
+    }
+
+    @ParameterizedTest(name = "[{index}] clock {0}")
+    @MethodSource("com.gs5.kycaml.risk.domain.RecordedMoments#readings")
+    @DisplayName("I-5: a decision leaves the moment of the evaluation as it was recorded, whatever the decision's own moment")
+    void shouldKeepTheEvaluationMomentAfterADecision(Instant reading, Instant recordedForTheDecision) {
+        // Given
+        evaluateAt(T1, new RawEvaluateCustomerRisk("C-1", "POLITICALLY_EXPOSED", DE_LOW,
+                List.of(rated("AE", "LOW")), DE_LOW, "AE", "REMOTE", true, "UNCONFIRMED_FINANCIAL_CRIME",
+                false, false, false));
+
+        // When
+        decideAt(reading, DecisionKind.FREEZE_ASSETS, 1L);
+
+        // Then
+        assertThat(stored("C-1").evaluatedAt()).isEqualTo(R1);
+        assertThat(stored("C-1").latestDecision().decidedAt()).isEqualTo(recordedForTheDecision);
+    }
+
+    @Test
+    @DisplayName("I-6: a decision taken 300 ns before the new year is never recorded in the new year")
+    void shouldNotRecordADecisionInTheNextYear() {
+        // Given
+        evaluateAt(T1, new RawEvaluateCustomerRisk("C-1", "POLITICALLY_EXPOSED", DE_LOW,
+                List.of(rated("AE", "LOW")), DE_LOW, "AE", "REMOTE", true, "UNCONFIRMED_FINANCIAL_CRIME",
+                false, false, false));
+
+        // When
+        decideAt(T4, DecisionKind.FREEZE_ASSETS, 1L);
+
+        // Then
+        var profile = stored("C-1");
+        assertThat(profile.updatedAt()).isBefore(NEW_YEAR).isBeforeOrEqualTo(T4);
+        assertThat(profile.latestDecision().decidedAt()).isBefore(NEW_YEAR).isBeforeOrEqualTo(T4);
+        var event = (RiskDomainEvent.ComplianceDecisionRecorded) repository.announcedEvents().get(1);
+        assertThat(event.occurredAt()).isBefore(NEW_YEAR).isBeforeOrEqualTo(T4);
+    }
 }
