@@ -56,6 +56,9 @@ owner's answers of 2026-11-07 recorded below.
 | D-41 | 2026-11-28 | "The count" in BR-46's log line is both numbers: the failed attempts that led to the quarantine, and the number of events that are quarantined at that moment across all customers. Neither identifies a customer (BR-43). |
 | D-42 | 2026-11-28 | Mutual TLS (D-28): a client certificate counts as registered only when it is exactly the registered certificate. The service compares the whole certificate before doing anything else and refuses any other with the constant 401, even when the subject and key match. Deployment rule: renewing a client certificate uses a new key pair. |
 | D-43 | 2026-11-28 | BR-46's metric is two numbers, both without tags (D-39): the events quarantined right now, read from the database, so it is correct after a restart and falls when an event is released; and the quarantines counted since the instance started. |
+| D-44 | 2026-11-28 | The product owner owns the BFF (D-34): its build and upkeep, its registration with the identity provider, its client certificate for mutual TLS (D-28, D-42) and its session store. |
+| D-45 | 2026-11-28 | D-09 extended: the input of a release (command 3) is limited to 16 KiB, refused as **request too large** in the same way. |
+| D-46 | 2026-11-28 | The metric of BR-46 (D-43) goes to OpenTelemetry. The service sends it out (push); it serves no endpoint for it, so no answer is added before identification (D-24). The metric carries only what D-39 allows. |
 
 ## Scope
 
@@ -365,7 +368,7 @@ Inputs and their hard constraints:
 | # | Refusal reason | Rule |
 |---|---|---|
 | 1 | Caller not identified | BR-01 |
-| 2 | Request too large | D-09 |
+| 2 | Request too large | D-09, D-45 |
 | 3 | Request not readable | D-12 |
 | 4 | Role may not perform this operation | BR-02, D-30 |
 | 5 | Customer not found | BR-04 |
