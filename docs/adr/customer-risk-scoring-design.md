@@ -1119,3 +1119,497 @@ Operations), SR-06 and SR-07 (Entra tenant setup: who may write the booking-cent
 access token), SR-08 (no maximum token lifetime), and Spring Boot 4.1.3 (patch release). The `ARCHITECT`
 decides D-19's registration shape first: the spec leaves open where an application-only token gets its
 booking centre.
+
+---
+
+## Addendum 2026-11-28 (3): the open identity decisions D-19, D-30, D-25, D-20 and D-28
+
+Stage 2, `@architect`, design mode. Source: spec D-13 to D-39, BR-01, BR-02, BR-37, BR-45, BR-46, command 3, A-02;
+`bff-boundary-v9.md` (latest BFF draft, not audited) read for context; the code of `707992f`'s tree
+(`risk/adapters/web`, `risk/adapters/access`, `shared/kernel`, `application.yml`). Written for `@test-designer`:
+every rule has an ID and every behaviour a table row. No production code, no change to the spec, the contract
+or the board. The four items below are one round of work (stages 3 and 4), in this order, because each uses
+the one before: D-19 gives the token a branch; D-30 adds a role to the human branch; D-25 asks the service
+"who is this?" and needs both; D-20 and D-28 put a transport under all of it.
+
+**Libraries.** None added. The test certificates come from `keytool`, which is part of the JDK
+(`System.getProperty("java.home")/bin/keytool`, verified on JDK 25 with the flags of 4.6). Boot 4.1.2 already
+carries the SSL bundle support (`spring.ssl.bundle.jks.*`, `server.ssl.*`; property names checked in the
+4.1.2 jars). No Maven coordinate is proposed, so no `maven-metadata.xml` was needed.
+
+| Item | Decision in one line | Built and tested in this repository now? |
+|---|---|---|
+| D-19 application check | The token's `azp` picks a branch: the BFF's client id gives the user branch (human roles, `scp` required), a registered onboarding client id gives the application-only branch (`ONBOARDING_SYSTEM`, no `scp`, booking centre from the registration); any other `azp` is no caller | **Yes, completely.** Tenant facts (4 of the Entra claims) are assumptions, listed in 1.2 |
+| D-30 role Operations | `ActorRole.OPERATIONS`, human branch only, refused on every operation that exists; no positive permission yet | **Partly.** The role, its refusals and the front-office change: yes. Releasing: no, it needs command 3 and quarantine, which do not exist (2.3) |
+| D-25 identification step | `GET /api/caller-identification`: 204 for an identified caller of any role, the constant 401 otherwise, no body read, no state | **Yes, completely** (the BFF's use of it is deferred, D-34) |
+| D-20 and D-28 mutual TLS | `server.ssl` with a bundle whose trust store holds the registered leaf certificates and nothing else, `client-auth: need`, a startup guard on that store | **Transport: yes**, in a real Tomcat with generated certificates. **Issuing, ingress, renewal: deployment.** One residual: expiry while running (4.7) |
+
+---
+
+### 1. D-19: the application check
+
+**Can be built and tested here now: yes, with generated tokens.** What cannot be checked here is what the
+bank's Entra tenant actually puts in the claims (1.2); the code reads only claims the tests can mint.
+
+#### 1.1 Rules
+
+| ID | Rule |
+|---|---|
+| AP-01 | The branch of a token is decided by one claim, the application claim (`azp`, name configured, 1.3), and by nothing else. It is read as a string that is canonical UUID text (`CanonicalUuid.parse`) and compared as a UUID with the registered client ids. Absent, not a string, not canonical, or not registered: **no caller** |
+| AP-02 | **User branch**: `azp` equals the BFF's client id. The token must carry the scope claim (`scp`, name configured) as a non-blank string: a user's token. The role must be one of `AML_ANALYST_L1`, `AML_ANALYST_L2`, `MLRO`, `FRONT_OFFICE`, `OPERATIONS`. The booking centre comes from the booking-centre claim, as today (D-14, D-16). `ONBOARDING_SYSTEM` here is no caller |
+| AP-03 | **Application-only branch**: `azp` equals the client id of a registered onboarding application. The token must **not carry the scope claim at all**: the key present with any value (text, empty text, empty list, null) is no caller. The role must be `ONBOARDING_SYSTEM`. A human role here is no caller |
+| AP-04 | In the application-only branch the booking centre is the one of the registration (D-19). The booking-centre claim is **never read**: present, absent, malformed or different, the registered centre is used. The service does not compare, log or reject it |
+| AP-05 | The actor id is the value of the configured actor claim (`oid`) in both branches, as today. For an application-only token `oid` is the object id of the application's service principal. No prefix, no client id, no `sub` fallback. A missing, non-string or blank `oid` is no caller (the checks of `ActorContext.parse` stay) |
+| AP-06 | D-15 and D-23 are unchanged and apply inside each branch: the role claim holds exactly one value, a single string or a list of one string, equal to an `ActorRole` name; a role of another application, a second value (also the same twice), a different case or a non-string is no caller. The set of admissible names depends on the branch (AP-02, AP-03). The single-string form stays accepted (D-15 asks for exactly one role, not for an array) |
+| AP-07 | Every refusal above is `Optional.empty()` from `CallerClaims.callerOf`, hence the constant 401 of `ProblemResponses.notIdentified()`, byte for byte (I-04, SR-04), with no reason, no log line and no metric. A defect (an unexpected exception) stays D-29 |
+| AP-08 | After the branch, `ActorContextResolver.identify` still keeps the caller only when its booking centre has a jurisdiction (`BookingCentres`). A registration whose centre is not in scope identifies nobody (defence in depth beside 1.3) |
+| AP-09 | The human-role set and the application-only set are written out by name, never as a complement of one another, and a test fails when a role of `ActorRole` is in neither or in both (a seventh role must force a decision) |
+| AP-10 | Registered means: listed in configuration (1.3). There is no other source: not a token, not a request, not a database row |
+
+"Issued for the BFF" is read as: the BFF is the **client** that asked Entra for the token (`azp`), the service
+is the resource (`aud`). That is the reading of `bff-boundary-v9.md` section 6 and the only one the claims
+allow. A user's token obtained by any other client of this API has another `azp` and is refused.
+
+#### 1.2 Which Entra claims decide, and how sure we are
+
+Source: Microsoft Learn, "Microsoft identity platform access tokens" and "Access token claims reference",
+as I know them. **The page was not reachable from this session (proxy 403), so every row is marked
+ASSUMPTION until someone checks a real token from the bank's tenant.** The code depends on rows 1 to 5 only.
+
+| # | Claim | What the code does with it | v2.0 access token, as I know it | Status |
+|---|---|---|---|---|
+| 1 | `azp` | The application claim (AP-01) | v2.0 only: the client id (GUID, lower case) of the application that requested the token. v1.0 tokens carry `appid` instead; the service already refuses v1.0 tokens (issuer, `accessTokenAcceptedVersion: 2`, yml comment) so `appid` is never read | ASSUMPTION (tenant) |
+| 2 | `scp` | Present: a user's (delegated) token. Absent: an application-only token | Space-separated delegated scopes; only in tokens issued for a signed-in user; not in client-credentials tokens | ASSUMPTION (tenant) |
+| 3 | `roles` | The one role (AP-06) | Array of app-role values. In a user token: roles assigned to the user or their groups. In an application-only token: the application permissions granted to the client | ASSUMPTION (tenant) |
+| 4 | `oid` | The actor (AP-05) | Object id of the principal: the user, or for application-only the client's service principal. `sub` equals `oid` in application-only tokens and is per-application for users | ASSUMPTION (tenant) |
+| 5 | `booking_centre` | Read in the user branch only (AP-02), never in the application branch (AP-04) | A directory extension attribute, renamed in the token configuration; Entra emits directory-extension claims for users, so an application-only token may not carry it at all (already noted in addendum (4)) | ASSUMPTION (tenant), and SR-06 stays open |
+| 6 | `idtyp` | **Not used.** It is an optional claim that must be added to the app manifest, and its value for user tokens is not something I can verify | `app` in application-only tokens when requested | not relied upon |
+| 7 | `azpacr` | **Not used.** It would let the service require that an application authenticated with a certificate (value 2) | v2.0 only: 0 public client, 1 secret, 2 certificate | optional hardening, not built |
+| 8 | `iss`, `aud`, `exp`, `nbf`, `tid`, `ver` | Unchanged (D-13, I-01, I-02) | `ver` 2.0 | unchanged |
+
+Tenant checklist for the deployment (it is a check, not code): the BFF's app registration is a confidential
+client whose user tokens for this API carry `scp` and `azp` of the BFF; each onboarding application obtains
+client-credentials tokens for this API that carry `roles: ["ONBOARDING_SYSTEM"]`, no `scp`, and `oid`; the API's
+manifest has `accessTokenAcceptedVersion: 2`; no app role named like an `ActorRole` is assignable to a
+principal that should not hold it.
+
+#### 1.3 Configuration shape and its validation (fail closed)
+
+```yaml
+app:
+  identity:
+    actor-claim: oid
+    role-claim: roles
+    booking-centre-claim: booking_centre
+    application-claim: azp          # new
+    scope-claim: scp                # new
+    key-cache-ttl: PT5M
+    bff-client-id: ${BFF_CLIENT_ID}                 # new, no default
+    onboarding-applications:                        # new, one entry per onboarding application; the shipped file lists three, one per booking centre of D-06
+      - client-id: ${ONBOARDING_US_CLIENT_ID}
+        booking-centre: ${ONBOARDING_US_BOOKING_CENTRE}
+      - client-id: ${ONBOARDING_GB_CLIENT_ID}
+        booking-centre: ${ONBOARDING_GB_BOOKING_CENTRE}
+      - client-id: ${ONBOARDING_DE_CLIENT_ID}
+        booking-centre: ${ONBOARDING_DE_BOOKING_CENTRE}
+```
+
+One validated record `ApplicationRegistrations`, `@Validated @ConfigurationProperties(prefix = "app")`, in
+`risk/adapters/config`, holding the `identity` tree above and `bookingCentres` (bound a second time on purpose,
+as `RiskProperties` does, so that the cross-check below can see it). The five claim names move out of the
+`@Value` defaults of `CallerClaims` into the same validated tree, with no default in code. Rules, each its own
+`@AssertTrue` or constraint with a message that names the property and the variable and **never prints the value**
+(the style of `IdentitySettings`):
+
+| ID | Rule | Property |
+|---|---|---|
+| AP-11 | The five claim names are non-blank | `app.identity.*-claim` |
+| AP-12 | `bff-client-id`, when present, is canonical UUID text. A literal `${BFF_CLIENT_ID}` (Boot binds an unset placeholder as text) is not, so an unset variable stops startup | `app.identity.bff-client-id` (`BFF_CLIENT_ID`) |
+| AP-13 | Every onboarding entry has a `client-id` and a `booking-centre`, both canonical UUID text | `app.identity.onboarding-applications[n].*` |
+| AP-14 | Client ids are pairwise distinct, and none equals the BFF's: one `azp` cannot lead to two branches | same |
+| AP-15 | Every registered booking centre is a key of `app.booking-centres` (D-06 scope). Two applications may share a centre (open question 3) | same |
+| AP-16 | **No registration means no caller of that kind.** The BFF id absent: no human is identified. The list absent or empty: no onboarding caller is identified. The service still starts. A present but unusable value never starts (AP-12 to AP-15) | |
+
+The shipped `application.yml` has no `app.booking-centres` today; the deployment supplies them, and AP-15 makes
+a deployment that forgets them fail at startup rather than refuse every onboarding call at run time.
+
+Types stage 3 stubs in `src/main` (same package as today's `CallerClaims`, signatures only): `ClaimNames(String actor, String role,
+String bookingCentre, String application, String scope)`; `ApplicationRegistry(@Nullable UUID bffClientId,
+Map<UUID, UUID> onboardingCentres)` (client id to booking centre, empty when nothing is registered);
+`CallerClaims(ClaimNames, ApplicationRegistry)` replacing the three-string constructor;
+`Optional<AuthenticatedCaller> callerOf(Jwt)` unchanged. `ActorContextResolver` and its `@Primary` test
+subclasses are untouched (`resolve()` keeps its signature).
+
+#### 1.4 The decision table (stage 3 turns each row into a test)
+
+`CallerClaimsTest` builds `Jwt` objects directly. Constants: BFF `bff00000-0000-0000-0000-000000000001`,
+onboarding DE `0de0a000-0000-0000-0000-000000000001` registered to centre DE `0de00000-0000-0000-0000-00000000000d`,
+onboarding US `05a0a000-0000-0000-0000-000000000001` registered to `05a00000-0000-0000-0000-0000000000a5`,
+unregistered `ee000000-0000-0000-0000-000000000001`. `oid` is present and valid unless a row says otherwise.
+
+| # | azp | scp | roles | booking_centre claim | Outcome |
+|---|---|---|---|---|---|
+| 1 | BFF | `"risk.read"` | `[MLRO]`, then each of `AML_ANALYST_L1`, `AML_ANALYST_L2`, `FRONT_OFFICE`, `OPERATIONS` | DE | caller: that role, tenant DE, actor = `oid` |
+| 2 | BFF | `"risk.read"` | `"MLRO"` (single string) | DE | caller (unchanged behaviour) |
+| 3 | ONB DE | absent | `[ONBOARDING_SYSTEM]` | absent | caller: `ONBOARDING_SYSTEM`, tenant DE (the registration's), actor = `oid` |
+| 4 | ONB DE | absent | `[ONBOARDING_SYSTEM]` | the US centre | caller with tenant **DE**: the claim is not read (AP-04) |
+| 5 | ONB DE | absent | `[ONBOARDING_SYSTEM]` | `"not-a-uuid"` | caller with tenant DE |
+| 6 | ONB US | absent | `[ONBOARDING_SYSTEM]` | absent | caller with tenant US |
+| 7 | absent; or a list; or a number; or `"bff"`; or a non-canonical UUID | any | any valid | DE | empty (AP-01) |
+| 8 | unregistered | absent | `[ONBOARDING_SYSTEM]` | DE | empty (AP-10) |
+| 9 | unregistered | `"risk.read"` | `[MLRO]` | DE | empty (a user token of another client) |
+| 10 | BFF | **absent** | `[MLRO]` | DE | empty: an application-only token of the BFF is not a human (AP-02) |
+| 11 | BFF | `""`, `" "`, `["a"]`, `7` | `[MLRO]` | DE | empty |
+| 12 | BFF | `"risk.read"` | `[ONBOARDING_SYSTEM]` | DE | empty: a user cannot be the onboarding system (the SR-01 hole) |
+| 13 | ONB DE | `"risk.read"`, `""`, `[]`, `null` value | `[ONBOARDING_SYSTEM]` | absent | empty (AP-03: the key alone refuses) |
+| 14 | ONB DE | absent | `[MLRO]` or `[OPERATIONS]` or any human role | DE | empty: no human role from an application (D-19) |
+| 15 | ONB DE | absent | `[ONBOARDING_SYSTEM, "Directory.Read"]`, `[ONBOARDING_SYSTEM, ONBOARDING_SYSTEM]`, `[]`, `[""]`, `["onboarding_system"]`, `[7]`, missing | absent | empty (D-15, D-23) |
+| 16 | BFF | `"risk.read"` | `[MLRO, OPERATIONS]`, `[MLRO, "Directory.Read"]`, `["Directory.Read"]`, `["mlro"]` | DE | empty |
+| 17 | BFF | `"risk.read"` | `[MLRO]` | absent, `"x"`, a non-string, or an out-of-scope centre | empty (the claim is read here; the out-of-scope case is `identify`, AP-08) |
+| 18 | BFF or ONB DE | as a valid row | as a valid row | as a valid row | `oid` absent, blank, a number, longer than 255 code points, or holding a control character: empty |
+| 19 | no `azp`, but `appid` equal to the BFF id | `"risk.read"` | `[MLRO]` | DE | empty (v1.0 shape, AP-01) |
+| 20 | with the claim names reconfigured (`application-claim: client`, `scope-claim: delegated`) | | | | rows 1, 3, 10 and 13 hold with the new names and fail with the old ones |
+| 21 | meta | | | | every `ActorRole` is in exactly one of the two role sets (AP-09) |
+
+**Over HTTP (`IdentityIT`)**, with a signed token and the real chain: row 3 evaluates (200) and the profile it created
+belongs to the **registered** centre (an L2 token of that centre reads it, 200; an L2 token of another centre gets
+404); rows 12, 13 and 14 answer the constant 401 byte-identical to a missing token on all four routes; the
+user-branch rows 1 and 2 keep their current answers.
+
+**Startup (`IdentitySettingsStartupIT`)**, one case each, the failure naming the property and the variable and
+not the value: AP-11, AP-12 (blank, not a UUID, literal `${BFF_CLIENT_ID}`), AP-13, AP-14 (duplicate; equal to the
+BFF's), AP-15 (centre not in `app.booking-centres`); and AP-16 (no BFF id; empty list; both: the service starts and
+every token row gives 401).
+
+**Shipped file (`ProductionIdentitySettingsTest`)**: `bff-client-id` and the six onboarding values come from the
+environment with no default; `application-claim` is `azp`; `scope-claim` is `scp`.
+
+#### 1.5 What changes in the existing tests, and why
+
+| Test or file | Change | Why |
+|---|---|---|
+| `CallerClaimsTest` | Constructor becomes `CallerClaims(ClaimNames, ApplicationRegistry)`; every existing row gets `azp` of the BFF and `scp`; rows of 1.4 added | The branch needs the application (AP-01) |
+| `TestTokens` | `claims(role)` adds `azp` (BFF constant) and `scp`; new `appClaims(String registration)` (`azp` of the onboarding application, `roles [ONBOARDING_SYSTEM]`, no `scp`, no `booking_centre`); the four client-id constants | The helpers must mint both token kinds |
+| `IdentityIT` | The three uses of `claims("ONBOARDING_SYSTEM")` become `appClaims`; `shouldAdmitAValidOnboardingToken` also proves the registered centre; `shouldAcceptASingleStringRole` stays (AP-06); the rows of 1.4 over HTTP are added | `claims("ONBOARDING_SYSTEM")` now has `scp` and is refused (row 12) |
+| `IdentityClaimNamesIT` | Tokens get `azp` and `scp`; one case renames the application and scope claims (row 20) | D-14 now covers five names |
+| `IdentityKeyCacheIT`, `IdentityKeysUnavailableIT` | Only through `TestTokens.claims`; no own change | |
+| `IdentitySettingsStartupIT`, `ProductionIdentitySettingsTest` | New cases of 1.4 | |
+| `src/test/resources/config/application.yml` | Adds the two claim names, `bff-client-id` (the BFF constant), one onboarding registration (DE application to the DE centre) and `app.booking-centres` for DE. Classes that set `app.booking-centres` themselves keep the same DE value (a different value for DE would fail AP-15) | The values have no code default |
+| `RiskApiFlowIT`, `RiskApiAdversarialIT`, `RiskApiHardeningIT`, `RiskApiContractIT` | None for D-19: they replace `resolve()` and never send a token | |
+| `openapi/customer-risk-scoring.yaml` | Prose only: the 401 description says a token is also refused when the presenting application is not registered for the role it asserts (BR-01, D-19). No route, field or status changes in this item. It is changed in the same commit as the code, as AGENTS.md requires | |
+
+---
+
+### 2. D-30: the role Operations
+
+**Can be built and tested here now: partly.** The role, its refusals and the front-office change: yes. A
+positive capability, releasing a quarantined event: **no**, and nothing meaningful can stand in for it.
+
+#### 2.1 Rules
+
+| ID | Rule |
+|---|---|
+| OP-01 | `ActorRole` gains `OPERATIONS` (Javadoc: a person who releases quarantined events through the BFF; no access to risk information, decisions or views; D-30, D-37). Six roles |
+| OP-02 | `OPERATIONS` is admissible only in the user branch (AP-02). From an application-only token, or from a user token of another client, it is no caller (1.4 rows 9, 14) |
+| OP-03 | `RiskPermissions.FRONT_OFFICE_STATUS` changes from `anyIdentifiedCaller()` to `rolesAllowed` of the five other roles. The spec says so twice: D-30 (no views) and query 2 (refusal "role may not perform this operation, for Operations only"). It is a behaviour change: an Operations caller gets 403 `permission-denied` on the status route, role judged before the customer (BR-03), the same problem shape as every other 403 (BR-41: no risk word; the existing text "The role OPERATIONS may not read this status." has none) |
+| OP-04 | Evaluate, compliance view and the three decisions stay as they are and already exclude `OPERATIONS`. An unrecognised kind of decision is judged as freezing (D-08), so Operations is 403 there too, before the body is understood |
+| OP-05 | The identification step (3) admits every role, `OPERATIONS` included: it reveals nothing and judges no operation |
+
+#### 2.2 The permission table after this item
+
+| Operation | ONBOARDING_SYSTEM | L1 | L2 | MLRO | FRONT_OFFICE | OPERATIONS |
+|---|---|---|---|---|---|---|
+| Evaluate (command 1) | yes | no | no | no | no | no |
+| Compliance view (query 1) | no | yes | yes | yes | no | no |
+| Escalate to EDD | no | yes | yes | yes | no | no |
+| Freeze assets | no | no | yes | yes | no | no |
+| Clear as false positive | no | no | yes | yes | no | no |
+| Front-office status (query 2) | yes | yes | yes | yes | yes | **no** (changed) |
+| Identification step (D-25) | yes | yes | yes | yes | yes | yes |
+| Release quarantined event (command 3) | no | no | no | no | no | yes (**later**, 2.3) |
+
+A-02 still says five roles and "front-office status: every role". D-30 is later and more specific and wins;
+A-02 needs the business analyst's amendment (open question 6, nothing here depends on it).
+
+#### 2.3 What can exist now, and what cannot
+
+Can: OP-01 to OP-05, with `PermissionMatrixTest`, `ActorRoleTest` (six names), and an HTTP test per existing
+operation that an Operations token gets 403 before any input is read (a body that is not JSON still gives 403,
+not 400). These are the "and nothing else" half of D-30, which is testable today.
+
+Cannot: the "may release" half. It needs command 3 (route, use case, `ReleaseQuarantinedEventError`, the
+release record) and, under it, quarantine itself (BR-44, BR-45, BR-46: V6, the relay's ordering and the
+tenth-attempt status, the front-office hold, the metric of D-39). None of that exists in the repository (the
+outbox keeps a parked row at `attempts >= 10` and says so in "Not doing"). `bff-boundary-v9.md` section 10 is
+a draft design for all of it, unaudited, and is its own increment, larger than this whole addendum. It is
+neither designed nor started here. No `RELEASE_QUARANTINE` permission constant is added now: a public
+permission with no operation to guard is dead code, and its test would test nothing a route could use.
+Command 3 adds the constant and the `OPERATIONS`-only row in the same round as its route.
+
+**Smallest honest step: OP-01 to OP-05 only.** Its value is real and narrow: from the first day an Operations
+token is a known role that can do nothing, instead of an unknown name that is 401, and the day command 3
+arrives only a positive row is added. It must not be described as "Operations is implemented": until command 3
+and the BFF exist no person holds this role and nothing can be released (D-37).
+
+#### 2.4 Tests and changes
+
+| Test | Change |
+|---|---|
+| `ActorRoleTest` | Six names, `OPERATIONS` added |
+| `PermissionMatrixTest` | `shouldAdmitEveryIdentifiedCallerToTheFrontOfficeStatus` becomes: every role except `OPERATIONS`; the `@EnumSource` rows keep covering `OPERATIONS` (refused everywhere); the absent-caller test stays |
+| `AuthenticatedCallerParseTest` | Covers `OPERATIONS` through its `@EnumSource` automatically |
+| `IdentityIT` (new) | A user token with `[OPERATIONS]`: 403 on evaluate, view, status and each decision kind including an unrecognised one; 204 on the identification step |
+| `RiskApiContractIT`, `openapi/customer-risk-scoring.yaml` | The status operation gains a documented `403` (the existing `permission-denied` problem), and its `x-permitted-roles` stays the five; `OPERATIONS` is listed nowhere as permitted. Contract and code change in the same commit |
+
+---
+
+### 3. D-25: the identification step for the BFF
+
+**Can be built and tested here now: yes.** It is a small route over `ActorContextResolver.identify`. The BFF
+that calls it is deferred (D-34).
+
+#### 3.1 Rules
+
+| ID | Rule |
+|---|---|
+| IS-01 | **Route:** `GET /api/caller-identification`, `CallerIdentificationResource` in `risk/adapters/web`. No path variable, no query parameter used, no request body read: neither `getInputStream`, `getReader` nor `getParameter*` is called by the handler. HEAD is served by the framework mapping of GET; it is not part of the contract and is tested only for its status |
+| IS-02 | **Answers.** Identified: `204`, `Cache-Control: no-store`, no body, no `WWW-Authenticate`, and no header that names a role, a booking centre or an actor. Not identified: the constant 401 of `ProblemResponses.notIdentified()`, byte for byte the answer of every other route (I-04). A defect in the token checks: 5xx (D-29). Nothing else, apart from the pre-identification answers D-26 and D-36 accept |
+| IS-03 | **It is the whole of BR-01**: token (D-13), application (D-19), claims (D-14 to D-16, D-23) and booking centre in scope, that is `actorContextResolver.identify(bookingCentres).isPresent()`, the same call the four resources and the chain's `callerIdentified` use. Mutual TLS (D-20) is the handshake and is not repeated here |
+| IS-04 | **No role is judged.** A decision's permission depends on its kind, which is in the body (D-08), and the decision and release routes judge size and readability before the role (BR-37, command 3 rows 2 to 4). A 403 here would be an answer those routes must not give. All six roles, `OPERATIONS` included, get 204. It uses no `Permission`, no `OperationGate` and no use case: the handler depends on the resolver and `BookingCentres` only (an ArchUnit rule in `RiskWebRulesTest`) |
+| IS-05 | **No state.** It reads no database, writes no row, no outbox event, no log line and no metric (BR-43: nothing about the caller is logged), and keeps nothing between calls: the next call re-identifies. A 204 promises only that this token was identified now. It does not promise that the role may do the next operation, nor that the token is still valid for the second call, which identifies again (that is the BFF's repeat rule, v9 section 15 item 4) |
+| IS-06 | **Security chain.** The route joins the explicit route lists of `BearerTokenSecurityConfiguration`: `GET` on the exact path is `permitAll` (the resource identifies, as the four resources do); every other method on the exact path goes through `callerIdentified`, so `OPTIONS`, `POST`, `PUT`, `DELETE`, `PATCH` with no identified caller are the constant 401 and, for an identified one, what the framework answers on the other routes today (the constant `request-not-handled` 405 for a wrong method; what an identified `OPTIONS` gets is the separate correction of `bff-boundary-v9.md` section 4.2 and is not asserted here) (SR-03, SR-11, D-36). A bad or missing token is answered by the filter or by the resource with the same bytes |
+| IS-07 | **Relation to D-24.** The step does not amend D-24. For an unidentified caller its answer is the constant 401 and nothing else, so a BFF that receives it reads no byte of the body. For an identified caller the BFF is then allowed to read the body (D-25) and the second call judges size, readability and role in the order of BR-37, identifying again |
+| IS-08 | **Relation to D-36.** The route adds no answer to the closed set of D-26 and D-36. Before identification it can answer only what those decisions already accept: the firewall's 400 (the path is fixed, so only a header or method the firewall refuses), the container's refusals, and the constant 401. A body sent to it, however large its declared `Content-Length`, is not examined: the answer is 204 or 401, never 400 or 413 |
+
+#### 3.2 Tests (stage 3, red)
+
+| Test | Observable |
+|---|---|
+| `IdentityIT` (real chain) | The six roles of the user branch and `ONBOARDING_SYSTEM` (application-only token): 204, empty body, `no-store`, none of `WWW-Authenticate`, `Content-Type`, and no header whose value contains the role name, the centre or the actor. No token, forged token, role of another application, out-of-scope centre, unregistered `azp`, user token with the onboarding role: the **same bytes** as `GET /api/risk-profiles/X` with no token (status line, headers without `Date`, body) |
+| same | A request with `Content-Length: 20000000` and no body sent, and one with 100 bytes of invalid JSON and `Content-Type: application/json`: 204 when identified, 401 when not; never 400, 413 or `100 Continue` |
+| same | `OPTIONS`, `POST`, `PUT`, `DELETE`, `PATCH` on the path: no token, bad token, or a signed token whose caller is not identified: the constant 401. With an identified caller, `POST`, `PUT`, `DELETE`, `PATCH`: the 405 `request-not-handled` that `IdentityIT.shouldKeepAnsweringAWrongMethodWithAValidTokenAsNotHandled` records for the other routes (`OPTIONS` with an identified caller is not asserted) |
+| `RiskWebRulesTest` (ArchUnit) | `CallerIdentificationResource` depends on `ActorContextResolver`, `BookingCentres` and web types only; no `domain.*UseCase`, no persistence, no `OperationGate` |
+| `RiskApiContractIT`, contract | The path is documented (204 and the shared 401), in the same commit |
+| A test that the handler never touches the body | A request wrapper whose `getInputStream`, `getReader` and `getParameter*` fail the test, applied to the resource called directly with `MockHttpServletRequest` |
+
+#### 3.3 The BFF ADR against the spec
+
+`bff-boundary-v9.md` section 3 agrees with D-24, D-25, D-26 and D-36 and with this section: same route, same
+204, no role check, no body read, constant 401. Differences to know, none a contradiction:
+
+* The spec fixes no route, method or success answer for D-25. `GET /api/caller-identification` and 204 are the
+  ADR's choice and are taken here as the design, not as a spec decision. The business analyst may add a rule
+  for it; none of the tests depends on that.
+* v9 lets the onboarding certificate reach the route too. Harmless (IS-05) and kept: the route has no
+  identity-dependent answer beyond 204 and 401.
+* v9 section 4.2 bundles with the route corrections that are **not** part of D-25: a catch-all that identifies
+  before answering an unknown path or a wrong method, an `OPTIONS` filter, CORS off, the `/error` path, a relaxed
+  firewall. That is a larger round. Section 6 below says where it collides with the spec and the tests.
+
+---
+
+### 4. D-20 and D-28: mutual TLS
+
+**Can be built and tested here now: the transport, yes.** A real Tomcat, generated certificates, one
+integration test class. What the issuing authority, the ingress and the renewal calendar do is deployment.
+
+#### 4.1 What belongs where
+
+| Concern | Repository | Deployment |
+|---|---|---|
+| TLS on every connection (D-20) | `server.ssl.enabled: true`, `bundle: service-tls`, pinned by a test of the shipped file | No plaintext listener in front or beside the service; TLS ends at this Tomcat (no re-sent certificate); ingress only from the BFF and onboarding segments (D-17) |
+| Only registered clients (D-20, D-28) | `client-auth: need`; a trust store holding **registered leaf certificates only**; a startup guard on its content (4.3) | Which certificates exist, who may register one, the file that holds them |
+| Registration and renewal | The trust store is configuration: a renewed leaf is a new entry in the file and a restart (`reload-on-update: false`, written and pinned: a reload would be a second path to change trust) | Add the new leaf before the rollout, remove the old one after; a calendar and an alert for expiry (4.7) |
+| Service certificate and key | Bundle `keystore` from the environment, no default | Issuance, storage, rotation |
+| Protocols and cipher suites | Not set; the JDK defaults apply | A decision for the security team (4.8), not for this design |
+| Test PKI | `TestPki` in `src/test` | None |
+
+#### 4.2 How D-28 is met without writing a trust manager
+
+Measured on JDK 25 with the default PKIX trust manager that Tomcat's JSSE path builds, a trust store that
+contains **only the registered leaves** (each a trusted-certificate entry, the leaf itself as the anchor):
+
+| Client certificate | Result |
+|---|---|
+| A registered leaf (alone, or with its issuing CA appended) | accepted |
+| A leaf from the **same CA** that issued a registered leaf, not registered | **refused** (no path to an anchor) |
+| A leaf of an unknown CA, or self-signed | refused |
+| A registered leaf that **has expired** | **accepted** (JSSE trusts an end-entity found in the store without checking its dates) |
+
+So D-28 ("refuses any certificate that is not a registered one, even if a trusted authority issued it") is met
+by what the store contains, with Boot's own bundle and no custom class. The condition is that the store holds no
+CA certificate: one CA entry would trust everything it issued. That is what the guard of 4.3 prevents. The last
+row is a gap, handled in 4.7. The probe used `TrustManagerFactory` directly; the IT of 4.5 confirms that Tomcat
+behaves the same.
+
+#### 4.3 Configuration and the startup guard (fail closed)
+
+```yaml
+server:
+  ssl:
+    enabled: true
+    bundle: service-tls
+    client-auth: need          # not want, not none
+spring:
+  ssl:
+    bundle:
+      jks:
+        service-tls:
+          reload-on-update: false
+          keystore:   {location: ${SERVICE_TLS_KEYSTORE},        type: PKCS12, password: ${SERVICE_TLS_KEYSTORE_PASSWORD}}
+          truststore: {location: ${CLIENT_CERTIFICATES_TRUSTSTORE}, type: PKCS12, password: ${CLIENT_CERTIFICATES_TRUSTSTORE_PASSWORD}}
+```
+
+No default for any of the four values: an unset variable binds as literal text, the bundle cannot load and the
+service does not start. Property names were checked against Boot 4.1.2 (`JksSslBundleProperties`: `keystore` and
+`truststore` with `location`, `type`, `password`; `server.ssl.client-auth` is `none`, `want` or `need`).
+
+| ID | Rule |
+|---|---|
+| TL-01 | **Guard on the trust store of `service-tls`**, run at startup, refusing to start (no `throw`: a validated record or a required collaborator that is a `@Nullable` bean, the two mechanisms already used in this design; stage 4 chooses) when: the bundle has **no trust store** (assumption: Tomcat then falls back to the JVM's default trust store and would accept any certificate a public CA issued; stage 3 proves what happens, the guard is wanted either way); the trust store has **no entries**; any entry is not a trusted-certificate entry; any entry is a **CA certificate** (`getBasicConstraints() != -1`); any entry is **not valid now** (expired or not yet valid). The message names the setting and the alias, never a subject, path or password |
+| TL-02 | The shipped file is pinned by a test that reads only `application.yml` (like `ProductionIdentitySettingsTest`, so the test configuration cannot mask it): `server.ssl.enabled` is `true`, `client-auth` is `need`, `bundle` is `service-tls`, the four values are bare placeholders, `reload-on-update` is `false`, `server.ssl.key-store`, `trust-store` and `trust-certificate` are absent, and there is no `server.http2`, `management.server` or second port setting |
+| TL-03 | `server.ssl.client-auth: need` also means a client that sends no certificate is refused in the handshake |
+
+Overriding these by environment variable (`SERVER_SSL_ENABLED=false`, `SERVER_SSL_CLIENT_AUTH=none`) is a
+deployment control, not a code guard: a guard that refused it would also refuse the existing plaintext tests. It
+is listed in 4.9 for AGENTS.md beside the D-11 controls.
+
+#### 4.4 Handshake outcomes (the IT table)
+
+`MutualTlsIT`: `@SpringBootTest(webEnvironment = RANDOM_PORT)` with the Postgres container like the other ITs,
+`server.ssl.enabled=true`, `server.ssl.bundle=service-tls`, `client-auth=need` and the bundle properties
+pointing at files `TestPki` wrote. The client is `java.net.http.HttpClient` with an `SSLContext` **built from
+explicit key and trust managers**, never the JVM default (this environment sets `javax.net.ssl.trustStore`).
+
+| Client | Expected |
+|---|---|
+| Leaf `bff`, registered, issued by CA1 | Handshake succeeds. With a valid BFF user token: `GET /api/caller-identification` 204; and an L2 token view of an unknown customer 404 |
+| Leaf `onboarding`, registered, issued by CA1 | Handshake succeeds; an application-only token evaluates, 200 |
+| Leaf `stranger`, **issued by CA1 but not registered** | `HttpClient.send` throws `IOException`; no HTTP response (D-28) |
+| Leaf `outsider` of CA2, and a self-signed leaf | Same |
+| No client certificate | Same (TL-03) |
+| Plain HTTP to the TLS port | No HTTP answer of the application (Tomcat's own handling of a non-TLS request; the test asserts only that no `caller-not-identified` problem body and no 2xx is returned) |
+
+The test asserts "throws `IOException`", not a message: in TLS 1.3 the client completes its side of the handshake
+before the server's rejection arrives, so the failure shows on the first read (`bad_certificate` alert or a
+reset). Stage 3 records which it is.
+
+#### 4.5 Test PKI without a library
+
+`TestPki` (in `src/test`, once per JVM): runs `keytool` through `ProcessBuilder` with `redirectErrorStream(true)`
+and reads the exit code (this environment prints `JAVA_TOOL_OPTIONS` banners on stderr; ignore the text). All
+PKCS12, password `changeit`, temp directory. Flags verified on JDK 25:
+
+| Artifact | Command (shortened) |
+|---|---|
+| CA1, CA2 | `-genkeypair -dname CN=CA1 -keyalg RSA -keysize 2048 -validity 30 -ext bc:c` |
+| A client leaf | `-genkeypair` for the leaf, `-certreq`, `-gencert -alias ca -rfc -validity 10 -ext eku=clientAuth`, then `-importcert` of the CA and the answer into the client store |
+| Service certificate | `-genkeypair -ext san=dns:localhost,ip:127.0.0.1` (self-signed; the client trusts it by explicit trust store) |
+| Registered trust store | one `-importcert -noprompt -alias bff` and `-alias onboarding` per leaf into `registered.p12`; **never a CA** |
+| Expired leaf (only if open question 2 is closed) | `-startdate -30d` on the certreq answer with `-validity 1` |
+
+Leaves: `bff`, `onboarding` (registered, CA1), `stranger` (CA1, unregistered), `outsider` (CA2), `selfsigned`.
+
+#### 4.6 Unit tests of the guard (Surefire, no Docker)
+
+`ClientCertificateRegistrationTest` over trust stores `TestPki` builds in memory or on disk: one trust store of
+two registered leaves passes; and each of TL-01 refuses: no trust store; empty; a CA certificate beside a leaf;
+a private-key entry; an expired leaf; a not-yet-valid leaf. The message names the alias and contains no
+subject text. `TlsSettingsStartupIT` (the `SpringApplicationBuilder` style of `IdentitySettingsStartupIT`) shows
+the whole service refusing to start for the CA entry and for the missing trust store, and for an unset
+`CLIENT_CERTIFICATES_TRUSTSTORE`.
+
+#### 4.7 Residual: a registered leaf that expires while the service runs
+
+Row 4 of 4.2: JSSE does not check the dates of a trusted end-entity. The guard stops a restart with an expired
+entry (fail visible), but a leaf that expires on a running service keeps working until the next restart. Closing
+it needs a custom trust manager installed into Tomcat (`bff-boundary-v9.md` section 5 designs one, with its
+own SSL context, a larger and more fragile piece) or a check on the presented certificate after the
+handshake in the identification path (which would make every plaintext test need a certificate). **Not built
+now; open question 2.** If the product owner closes it, the missing test is: an expired registered leaf is
+refused in the handshake or, by the post-handshake variant, the constant 401.
+
+#### 4.8 Not decided here
+
+Which TLS versions and cipher suites to allow (`server.ssl.enabled-protocols`, `ciphers`); certificate
+revocation (CRL or OCSP: none, as today); mapping a certificate to an application (open question 1).
+
+#### 4.9 The existing integration tests that talk plain HTTP
+
+| Test | Transport after this item | Change |
+|---|---|---|
+| `RiskApiFlowIT` | MockMvc, no server | none |
+| `RiskApiAdversarialIT`, `RiskApiHardeningIT`, `RiskApiContractIT` | plain HTTP, resolver overridden | none, once `src/test/resources/config/application.yml` sets `server.ssl.enabled: false` |
+| `IdentityIT`, `IdentityClaimNamesIT`, `IdentityKeyCacheIT`, `IdentityKeysUnavailableIT` | plain HTTP, real token chain | none for TLS; D-19 changes of 1.5 only |
+| `IdentitySettingsStartupIT` | no server request | none for TLS (the bundle is built lazily, so the unresolved placeholders do not matter while `enabled` is false; stage 3 confirms) |
+| `MutualTlsIT`, `TlsSettingsStartupIT`, `ClientCertificateRegistrationTest`, `ProductionTlsSettingsTest` | new | the only places TLS is on |
+
+The cost of this choice is stated: no identification test runs over TLS, only `MutualTlsIT` does, with one full
+path (certificate, token, route). The alternative, moving all seven `RANDOM_PORT` classes to HTTPS as
+`bff-boundary-v9.md` section 5 does, buys coverage of the interplay of certificate and token and costs a
+client, raw `SSLSocket` use in the hardening tests and a PKI in each class. The interplay is nil by design in this
+item (the service never reads the certificate after the handshake), so the cheaper choice is taken. If the
+product owner binds a token to a certificate (question 1), this table must be redone.
+
+AGENTS.md lines for the orchestrator to add (the architect does not edit it): the TLS settings of 4.3 are pinned
+and must not be overridden by environment (`SERVER_SSL_*`, `SPRING_SSL_BUNDLE_*` beyond the four variables);
+the trust store holds registered leaves only, never a CA; `server.ssl.enabled: false` exists in the test
+configuration only; renewal is a new entry plus restart; D-19 registrations and their variables.
+
+---
+
+### 5. Stage 3 and 4 hand-over
+
+| Stage 3 writes (red, `test-compile` passes) | Gate |
+|---|---|
+| `CallerClaimsTest` rows 1 to 21; `TestTokens`; `IdentityIT` additions (D-19 over HTTP, the six roles, the identification step, Operations 403s); `IdentityClaimNamesIT`, `IdentitySettingsStartupIT`, `ProductionIdentitySettingsTest` additions | `./mvnw -B test` fails |
+| `ActorRoleTest`, `PermissionMatrixTest` | fails |
+| `ClientCertificateRegistrationTest`, `ProductionTlsSettingsTest`, `RiskWebRulesTest` rule for `CallerIdentificationResource` | fails |
+| `MutualTlsIT`, `TlsSettingsStartupIT`, `TestPki` | `*IT` need Docker; `test-compile` passes. Per the note in "Recorded after stage 4 (identity)", `check-write-lock.sh red` checks Surefire only, so the red state of the ITs is shown by running them |
+| Stubs in `src/main` (signatures of 1.3, `CallerIdentificationResource`, the guard class), `ActorRole.OPERATIONS` | as done in earlier rounds; the orchestrator notes it |
+| `src/test/resources/config/application.yml`; the contract file `openapi/customer-risk-scoring.yaml` | stage 3 (contract prose, the new path, the status 403) |
+
+Stage 4 touches `src/main` only: `ActorRole`, `RiskPermissions`, `CallerClaims`, the new records, the new
+resource, `BearerTokenSecurityConfiguration` (route lists), the guard, `application.yml`.
+
+---
+
+### 6. Contradictions and gaps found
+
+| # | Between | Finding | Consequence here |
+|---|---|---|---|
+| 1 | Spec D-36 ("every other answer before identification, `OPTIONS` on a route included, is a defect") and the code and tests | `IdentityIT.shouldKeepAnsweringAnUnknownPathAsNotHandled` pins the constant **404** for an unknown path with no token, and `SR-03 "as before"` records it as accepted. D-26 accepts the BFF's 404 for an unknown route, not the service's | Not changed here. Question 4. `bff-boundary-v9.md` section 4.2 item 3 would make the service identify first |
+| 2 | Spec A-02 and D-15, D-30 | A-02 still lists five roles and "front-office status: every role"; D-15 and D-30 make six, and D-30 removes the views | OP-03 follows D-30. Question 6 |
+| 3 | `bff-boundary-v9.md` section 6 and spec D-15 | v9 refuses a role claim that is a single string; D-15 says "exactly one of the roles", and the shipped `CallerClaimsTest` accepts a single string | AP-06 keeps it accepted: no decision asks for the stricter form |
+| 4 | `bff-boundary-v9.md` section 5 and spec D-19, D-20 | v9 ties each certificate's subject to an application (one chain per registration). No spec decision asks for it | Not taken. Question 1 |
+| 5 | Spec BR-03 and BR-37, D-08 | BR-03 says the role is judged before any input; BR-37 and D-08 read the body before the role for a decision. Already CR-09 on the board | IS-04 is consistent with BR-37; no change |
+| 6 | Spec D-25 and the catalogues | D-25 is a decision without a rule ID, a route or an answer in the spec; the design supplies them (3.3) | The business analyst may add a rule |
+| 7 | Addendum 2026-11-28 (2), "Out of this round, open" | It says the spec leaves open where an application-only token gets its booking centre. D-19 does say: from the registration | Closed by AP-04 |
+
+---
+
+### 7. Open questions for the product owner
+
+1. **Should a token's application be bound to the client certificate that carried it?** Today (D-19 and D-20 as
+   written) the two checks are independent: any registered certificate may carry a token of any registered
+   application. Binding them (a BFF token only on the BFF's certificate) is defence in depth that `bff-boundary-v9.md`
+   already designs; it needs a certificate-to-application field in the registration. Recommendation: yes, in a later
+   increment; not built, so that this one stays small.
+2. **A registered certificate that expires while the service runs: accept until the next restart (with a
+   renewal alert), or refuse at once?** 4.7. Recommendation: refuse, by the custom trust manager of v9, once the BFF
+   exists; until then the alert and the startup guard.
+3. **Is there one onboarding application per booking centre, and may two applications register for one?** The
+   shipped file lists three (D-06). The design allows two applications on one centre; say if it must not.
+4. **Is the service's own constant 404 for an unknown path, with no token, acceptable under D-36?** The tests say
+   yes ("as before"); the text of D-36 says every other answer is a defect.
+5. **Who writes the directory attribute behind the booking-centre claim, and are ID tokens refused as access tokens?**
+   (SR-06, SR-07, tenant setup; the user branch depends on it.)
+6. **A-02 to be amended to six roles** (business analyst).
+7. **The owner of the BFF** (D-34, `bff-boundary-v9.md` section 17 item 1). Until named, no person reaches the service
+   and nothing quarantined can be released (D-37).
+
+### Recorded after this design
+
+The registrations are the first configuration in this service that names applications; the three onboarding
+entries and the BFF id are deployment inputs, listed with their variables so the checks of D-11 can be extended
+(1.3). Spring Boot 4.1.3 (patch) and SR-08 (token lifetime) remain open as on the board.
